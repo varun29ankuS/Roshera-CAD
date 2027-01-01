@@ -15,7 +15,8 @@ use super::lifecycle::{self, OpSpec};
 use super::{CommonOptions, OperationError, OperationResult};
 use crate::math::{Point3, Tolerance, Vector3};
 use crate::primitives::{
-    edge::{Edge, EdgeId},
+    curve::ParameterRange,
+    edge::{Edge, EdgeId, EdgeOrientation},
     face::{Face, FaceId},
     r#loop::Loop,
     shell::{Shell, ShellType},
@@ -736,13 +737,7 @@ fn create_offset_edge(
         let edge = model.edges.get(edge_id).ok_or_else(|| {
             OperationError::InvalidGeometry(format!("create_offset_edge: edge {edge_id} not found"))
         })?;
-        let (sv, ev, orient, prange, curve_id_src) = (
-            edge.start_vertex,
-            edge.end_vertex,
-            edge.orientation,
-            edge.param_range,
-            edge.curve_id,
-        );
+        let (sv, ev, curve_id_src) = (edge.start_vertex, edge.end_vertex, edge.curve_id);
         let start_inset = vertex_insets.get(&sv).copied();
         let end_inset = vertex_insets.get(&ev).copied();
         let edge_is_linear = model
@@ -779,7 +774,9 @@ fn create_offset_edge(
             let vs = model.vertices.add_or_find(sp.x, sp.y, sp.z, tol);
             let ve = model.vertices.add_or_find(ep.x, ep.y, ep.z, tol);
             let curve_id = model.curves.add(Box::new(Line::new(sp, ep)));
-            let offset_edge = Edge::new(0, vs, ve, curve_id, orient, prange);
+            // The line is drawn from one vertex to the other: the source edge's own
+            // sense and range are of the source's curve.
+            let offset_edge = Edge::new_auto_range(0, vs, ve, curve_id, EdgeOrientation::Forward);
             return Ok(model.edges.add(offset_edge));
         }
     }
@@ -1896,6 +1893,9 @@ fn reconcile_curved_planar_rim_corners(
             edge.start_vertex = new_sv;
             edge.end_vertex = new_ev;
             edge.curve_id = new_curve_id;
+            // All of it, from the one vertex to the other.
+            edge.orientation = EdgeOrientation::Forward;
+            edge.param_range = ParameterRange::unit();
         }
     }
 
@@ -3288,7 +3288,6 @@ fn add_or_find_corner_edge(
     p_end: Vector3,
 ) -> OperationResult<(EdgeId, bool)> {
     use crate::primitives::curve::Line;
-    use crate::primitives::edge::EdgeOrientation;
 
     let key = if start <= end {
         (start, end)
@@ -3339,7 +3338,6 @@ fn create_wall_face(
     corner_edges: &mut std::collections::HashMap<(VertexId, VertexId), EdgeId>,
 ) -> OperationResult<FaceId> {
     use crate::primitives::curve::Line;
-    use crate::primitives::edge::EdgeOrientation;
     use crate::primitives::r#loop::LoopType;
     use crate::primitives::surface::Plane;
 
@@ -3667,7 +3665,7 @@ fn solid_min_extent(model: &BRepModel, solid_id: SolidId) -> Option<f64> {
     let mut min = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
     let mut max = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
     let mut seen_any = false;
-    let mut absorb = |p: Point3, min: &mut Point3, max: &mut Point3, seen: &mut bool| {
+    let absorb = |p: Point3, min: &mut Point3, max: &mut Point3, seen: &mut bool| {
         *min = min.min(&p);
         *max = max.max(&p);
         *seen = true;
@@ -4641,5 +4639,61 @@ mod tests {
             cert.is_sound(),
             "extruded tray ValidityCertificate is not sound: {cert:?}"
         );
+    }
+
+    /// Every edge's curve runs from its one vertex to its other, whichever way the edge it
+    /// was moved in from ran along its own.
+    #[test]
+    fn a_hollows_edges_end_at_their_vertices() {
+        use crate::math::Matrix4;
+        use crate::operations::{boolean_operation, transform_solid, BooleanOp};
+        use crate::operations::{BooleanOptions, TransformOptions};
+        let built = |made: Result<GeometryId, _>| match made {
+            Ok(GeometryId::Solid(s)) => s,
+            other => panic!("a solid: {other:?}"),
+        };
+        for op in [BooleanOp::Difference, BooleanOp::Union] {
+            let mut model = BRepModel::new();
+            let block = built(TopologyBuilder::new(&mut model).create_box_3d(8.0, 8.0, 8.0));
+            let mut make = TopologyBuilder::new(&mut model);
+            let other = if op == BooleanOp::Union {
+                built(make.create_box_3d(8.0, 8.0, 8.0))
+            } else {
+                let (at, up) = (Point3::new(0.0, 0.0, -5.0), Vector3::new(0.0, 0.0, 1.0));
+                built(make.create_cylinder_3d(at, up, 2.0, 10.0))
+            };
+            if op == BooleanOp::Union {
+                let aside = Matrix4::from_translation(&Vector3::new(4.0, 4.0, 0.0));
+                transform_solid(&mut model, other, aside, TransformOptions::default())
+                    .expect("moved aside");
+            }
+            let solid = boolean_operation(&mut model, block, other, op, BooleanOptions::default())
+                .expect("a boolean");
+            let top = 4.0;
+            let shell = model.solids.get(solid).expect("a solid").outer_shell;
+            let faces = model.shells.get(shell).expect("a shell").faces.clone();
+            let open = faces.into_iter().find(|&f| {
+                let points = loop_vertex_positions(&model, f);
+                !points.is_empty() && points.iter().all(|p| (p.z - top).abs() < 1e-6)
+            });
+            let open = vec![open.expect("a top")];
+            let hollow = offset_solid(&mut model, solid, 1.0, open, OffsetOptions::default())
+                .unwrap_or_else(|e| panic!("{op:?}: {e}"));
+            let shell = model.solids.get(hollow).expect("a hollow").outer_shell;
+            let faces = model.shells.get(shell).expect("a shell").faces.clone();
+            let loops = faces
+                .iter()
+                .flat_map(|&f| model.faces.get(f).expect("a face").all_loops());
+            for l in loops {
+                for &e in &model.loops.get(l).expect("a loop").edges {
+                    let edge = model.edges.get(e).expect("an edge");
+                    for (t, v) in [(0.0, edge.start_vertex), (1.0, edge.end_vertex)] {
+                        let end = edge.evaluate(t, &model.curves).expect("an end");
+                        let at = model.vertices.get(v).expect("a vertex").point();
+                        assert!(end.distance(&at) < 1e-6, "{op:?} edge {e}: {end:?} {at:?}");
+                    }
+                }
+            }
+        }
     }
 }

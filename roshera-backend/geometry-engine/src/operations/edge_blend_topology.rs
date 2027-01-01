@@ -45,17 +45,19 @@
 
 use super::trim::{TrimCurve, TrimSide};
 use super::{OperationError, OperationResult};
-use crate::math::Tolerance;
+use crate::math::{Point3, Tolerance};
 use crate::primitives::{
-    curve::{CurveId, ParameterRange},
+    curve::{Arc, Curve, CurveId, Line, ParameterRange},
     edge::{EdgeId, EdgeOrientation},
     face::FaceId,
     r#loop::LoopId,
+    shell::ShellId,
     solid::SolidId,
     topology_builder::BRepModel,
     vertex::VertexId,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::f64::consts::{PI, TAU};
 
 /// Data captured at blend-face construction time, consumed by
 /// `splice_blend_edge` to re-stitch the surrounding topology.
@@ -377,14 +379,141 @@ pub(crate) fn splice_blend_edge(
     Ok(())
 }
 
-/// Walk the outer shell of `solid_id` and collect every face whose
-/// outer loop references `vertex` and that is not in `exclude`.
+/// The shell of `solid_id` that `face` is in: the outer one, a void's, or that of
+/// another body of the same part.
+fn shell_of(model: &BRepModel, solid_id: SolidId, face: FaceId) -> Option<ShellId> {
+    let shells = model.solids.get(solid_id)?.all_shells();
+    let holds = |s: &ShellId| {
+        model
+            .shells
+            .get(*s)
+            .is_some_and(|s| s.faces.contains(&face))
+    };
+    shells.into_iter().find(holds)
+}
+
+/// Files the faces a blend has `made` in the shell of the faces beside them, once
+/// those have its edges: a blend on a void's edge belongs to the void.
+pub(crate) fn file_in_shells(
+    model: &mut BRepModel,
+    solid_id: SolidId,
+    made: &[FaceId],
+) -> OperationResult<()> {
+    let solid = model
+        .solids
+        .get(solid_id)
+        .ok_or_else(|| OperationError::InvalidGeometry(format!("Solid {solid_id} not found")))?;
+    let (outer, shells) = (solid.outer_shell, solid.all_shells());
+    let edges_of = |face: FaceId| -> Vec<EdgeId> {
+        let loops = model.faces.get(face).map(|f| f.all_loops());
+        let loops = loops.into_iter().flatten();
+        let loops = loops.filter_map(|l| model.loops.get(l));
+        loops.flat_map(|l| l.edges.iter().copied()).collect()
+    };
+    let mut homes = Vec::with_capacity(made.len());
+    for &face in made {
+        let own: HashSet<EdgeId> = match shells.len() {
+            1 => HashSet::new(),
+            _ => edges_of(face).into_iter().collect(),
+        };
+        let beside = |s: &&ShellId| {
+            let faces = model.shells.get(**s).map(|s| s.faces.as_slice());
+            let mut others = faces.unwrap_or_default().iter();
+            others.any(|f| !made.contains(f) && edges_of(*f).iter().any(|e| own.contains(e)))
+        };
+        let home = shells.iter().find(beside).copied().unwrap_or(outer);
+        homes.push((face, home));
+    }
+    for (face, home) in homes {
+        for shell in shells.iter().filter(|&&s| s != home) {
+            if let Some(shell) = model.shells.get_mut(*shell) {
+                if shell.faces.contains(&face) {
+                    shell.remove_face(face);
+                }
+            }
+        }
+        let shell = model
+            .shells
+            .get_mut(home)
+            .ok_or_else(|| OperationError::InvalidGeometry(format!("Shell {home} not found")))?;
+        if !shell.faces.contains(&face) {
+            shell.add_face(face);
+        }
+    }
+    Ok(())
+}
+
+/// Puts the faces `made` by a blend, all in the outer shell so far, into the shell of
+/// the faces they are sewn to: a cavity's own, where its edges were blended.
+pub(crate) fn into_own_shells(
+    model: &mut BRepModel,
+    solid_id: SolidId,
+    made: &[FaceId],
+) -> OperationResult<()> {
+    let missing = |what: &str| OperationError::InvalidGeometry(format!("{what} is missing"));
+    let solid = model.solids.get(solid_id);
+    let outer = solid.ok_or_else(|| missing("a solid"))?.outer_shell;
+    let shells = solid.map(|s| s.all_shells()).unwrap_or_default();
+    if shells.len() < 2 {
+        return Ok(());
+    }
+    let mut home: HashMap<FaceId, ShellId> = HashMap::new();
+    for &id in &shells {
+        let shell = model.shells.get(id).ok_or_else(|| missing("a shell"))?;
+        home.extend(shell.faces.iter().map(|&f| (f, id)));
+    }
+    let edges_of = |f: FaceId| {
+        let loops = model.faces.get(f).map(|f| f.all_loops());
+        let loops = loops.into_iter().flatten();
+        loops
+            .filter_map(|l| model.loops.get(l))
+            .flat_map(|l| l.edges.iter().copied())
+            .collect::<Vec<EdgeId>>()
+    };
+    let mut beside: HashMap<EdgeId, Vec<FaceId>> = HashMap::new();
+    for &f in home.keys() {
+        for e in edges_of(f) {
+            beside.entry(e).or_default().push(f);
+        }
+    }
+    // From the faces that were there on over the new ones.
+    let new: HashSet<FaceId> = made.iter().copied().collect();
+    let mut ready: Vec<FaceId> = home.keys().copied().filter(|f| !new.contains(f)).collect();
+    let mut told: HashSet<FaceId> = ready.iter().copied().collect();
+    let mut moves = Vec::new();
+    while let Some(f) = ready.pop() {
+        let Some(&own) = home.get(&f) else {
+            continue;
+        };
+        for next in edges_of(f).iter().filter_map(|e| beside.get(e)).flatten() {
+            if told.insert(*next) {
+                if home.insert(*next, own) == Some(outer) && own != outer {
+                    moves.push((*next, own));
+                }
+                ready.push(*next);
+            }
+        }
+    }
+    moves.sort_unstable();
+    for (face, shell) in moves {
+        if let Some(outer) = model.shells.get_mut(outer) {
+            outer.remove_face(face);
+        }
+        let shell = model.shells.get_mut(shell);
+        shell.ok_or_else(|| missing("a shell"))?.add_face(face);
+    }
+    Ok(())
+}
+
+/// Walk the shell of `solid_id` that the faces in `exclude` are in, and collect
+/// every face with `vertex` on one of its loops that is not one of them. The corner of a
+/// pocket's mouth, or of a boss's foot, is on an inner loop of its face.
 ///
 /// Shared by [`find_third_face_at_vertex`] (which requires exactly one
 /// match to close a single-edge fillet cap) and
 /// [`third_face_candidate_count`] (the read-only pre-flight the all-edges
 /// graceful skip uses to detect a termination surgery could not close).
-pub(crate) fn outer_shell_faces_at_vertex(
+pub(crate) fn shell_faces_at_vertex(
     model: &BRepModel,
     solid_id: SolidId,
     vertex: VertexId,
@@ -394,9 +523,12 @@ pub(crate) fn outer_shell_faces_at_vertex(
         .solids
         .get(solid_id)
         .ok_or_else(|| OperationError::InvalidGeometry(format!("Solid {} not found", solid_id)))?;
-    let shell = model.shells.get(solid.outer_shell).ok_or_else(|| {
-        OperationError::InvalidGeometry(format!("Outer shell {} not found", solid.outer_shell))
-    })?;
+    let own = exclude.first().and_then(|&f| shell_of(model, solid_id, f));
+    let shell_id = own.unwrap_or(solid.outer_shell);
+    let shell = model
+        .shells
+        .get(shell_id)
+        .ok_or_else(|| OperationError::InvalidGeometry(format!("Shell {shell_id} not found")))?;
 
     let mut matches = Vec::with_capacity(2);
     for &face_id in &shell.faces {
@@ -407,26 +539,29 @@ pub(crate) fn outer_shell_faces_at_vertex(
             .faces
             .get(face_id)
             .ok_or_else(|| OperationError::InvalidGeometry(format!("Face {} missing", face_id)))?;
-        let lp = model.loops.get(face.outer_loop).ok_or_else(|| {
-            OperationError::InvalidGeometry(format!(
-                "Loop {} missing on face {}",
-                face.outer_loop, face_id
-            ))
-        })?;
-        for &edge_id in &lp.edges {
-            let edge = model.edges.get(edge_id).ok_or_else(|| {
-                OperationError::InvalidGeometry(format!("Edge {} missing", edge_id))
+        let mut meets = false;
+        for loop_id in face.all_loops() {
+            let lp = model.loops.get(loop_id).ok_or_else(|| {
+                OperationError::InvalidGeometry(format!(
+                    "Loop {} missing on face {}",
+                    loop_id, face_id
+                ))
             })?;
-            if edge.start_vertex == vertex || edge.end_vertex == vertex {
-                matches.push(face_id);
-                break;
+            for &edge_id in &lp.edges {
+                let edge = model.edges.get(edge_id).ok_or_else(|| {
+                    OperationError::InvalidGeometry(format!("Edge {} missing", edge_id))
+                })?;
+                meets |= edge.start_vertex == vertex || edge.end_vertex == vertex;
             }
+        }
+        if meets {
+            matches.push(face_id);
         }
     }
     Ok(matches)
 }
 
-/// Count the outer-shell faces incident to `vertex` other than those in
+/// Count the faces incident to `vertex` other than those in
 /// `exclude` (typically a blend edge's two adjacent faces). Used by the
 /// all-edges graceful skip to decide, WITHOUT mutating topology, whether a
 /// single-edge fillet termination at `vertex` could be closed by surgery:
@@ -440,11 +575,11 @@ pub(crate) fn third_face_candidate_count(
     vertex: VertexId,
     exclude: &[FaceId],
 ) -> OperationResult<usize> {
-    Ok(outer_shell_faces_at_vertex(model, solid_id, vertex, exclude)?.len())
+    Ok(shell_faces_at_vertex(model, solid_id, vertex, exclude)?.len())
 }
 
-/// Walk the outer shell of `solid_id` and return the first face that
-/// references `vertex` in its outer loop and is not in `exclude`.
+/// Walk the outer shell of `solid_id` and return the one face with
+/// `vertex` on one of its loops that is not in `exclude`.
 ///
 /// In a 3-valent corner exactly one such face exists; if zero or two+
 /// match we error out rather than guess.
@@ -454,7 +589,7 @@ fn find_third_face_at_vertex(
     vertex: VertexId,
     exclude: &[FaceId],
 ) -> OperationResult<FaceId> {
-    let matches = outer_shell_faces_at_vertex(model, solid_id, vertex, exclude)?;
+    let matches = shell_faces_at_vertex(model, solid_id, vertex, exclude)?;
 
     match matches.as_slice() {
         [only] => Ok(*only),
@@ -525,9 +660,10 @@ fn splice_face_along_edge(
             .get(loop_id)
             .ok_or_else(|| OperationError::InvalidGeometry(format!("Loop {} missing", loop_id)))?;
         let n = lp.edges.len();
-        if n < 3 {
+        // Of two edges the other one gives way at both its ends, one after the other.
+        if n < 2 {
             return Err(OperationError::InvalidGeometry(format!(
-                "Face {} loop has only {} edges; blend surgery needs ≥3",
+                "Face {} loop has only {} edges; blend surgery needs ≥2",
                 face_id, n
             )));
         }
@@ -641,8 +777,9 @@ fn splice_face_along_edge(
 /// terminates at the trim point. Visually: the original sharp edge
 /// persists alongside the new fillet face. We project the replacement
 /// vertex's 3D coordinate onto the curve via `Curve::closest_point`
-/// and update the corresponding endpoint of `param_range`.
-fn rewire_edge_vertex(
+/// and update the corresponding endpoint of `param_range`. Where the vertex
+/// lies past the end of a line or an arc, the edge gets a longer one.
+pub(super) fn rewire_edge_vertex(
     model: &mut BRepModel,
     edge_id: EdgeId,
     expected: VertexId,
@@ -652,7 +789,7 @@ fn rewire_edge_vertex(
 ) -> OperationResult<()> {
     // Snapshot the edge's curve + orientation + current range BEFORE we
     // mutate, so the curve projection runs against the unchanged geometry.
-    let (curve_id, edge_orientation, mut param_range, current_at_terminal) = {
+    let (mut curve_id, edge_orientation, mut param_range, current_at_terminal) = {
         let edge = model
             .edges
             .get(edge_id)
@@ -688,28 +825,27 @@ fn rewire_edge_vertex(
                 replacement
             ))
         })?;
-        crate::math::Point3::new(v.position[0], v.position[1], v.position[2])
+        Point3::new(v.position[0], v.position[1], v.position[2])
     };
 
     // Project the new vertex onto the underlying curve to find the new
     // parameter. For straight-line edges this is exact; for NURBS / arc
     // curves it uses each curve type's closest_point implementation.
-    let new_param = {
+    let (new_param, nearest) = {
         let curve = model.curves.get(curve_id).ok_or_else(|| {
             OperationError::InvalidGeometry(format!(
                 "Edge {} references missing curve {}",
                 edge_id, curve_id
             ))
         })?;
-        let (t, _projected) = curve
+        curve
             .closest_point(&replacement_position, Tolerance::default())
             .map_err(|e| {
                 OperationError::InvalidGeometry(format!(
                     "Curve {} closest_point failed during blend retrim: {:?}",
                     curve_id, e
                 ))
-            })?;
-        t
+            })?
     };
 
     // Decide which endpoint of `param_range` corresponds to the vertex
@@ -724,7 +860,17 @@ fn rewire_edge_vertex(
         (true, EdgeOrientation::Backward) => false,
         (false, EdgeOrientation::Backward) => true,
     };
-    if updates_high_param {
+    let past_the_end = nearest.distance(&replacement_position) > Tolerance::default().distance();
+    let longer = past_the_end
+        .then(|| {
+            let curve = model.curves.get(curve_id)?;
+            lengthened(curve, param_range, replacement_position, updates_high_param)
+        })
+        .flatten();
+    if let Some(longer) = longer {
+        curve_id = model.curves.add(longer);
+        param_range = ParameterRange::new(0.0, 1.0);
+    } else if updates_high_param {
         param_range.end = new_param;
     } else {
         param_range.start = new_param;
@@ -752,13 +898,71 @@ fn rewire_edge_vertex(
     } else {
         edge.start_vertex = replacement;
     }
+    edge.curve_id = curve_id;
     edge.param_range = new_range;
     edge.invalidate_length_cache();
     Ok(())
 }
 
-/// Insert `cap_edge` into `face_id`'s outer loop at the unique site
-/// where the loop has just opened up between `vertex_a` and `vertex_b`.
+/// The part `range` of a line or an arc, grown at its high or low end to `to`, which
+/// lies past it. `None` where `to` is not straight on, or the curve is of another kind.
+fn lengthened(
+    curve: &dyn Curve,
+    range: ParameterRange,
+    to: Point3,
+    at_high_end: bool,
+) -> Option<Box<dyn Curve>> {
+    let near = Tolerance::default().distance();
+    let any = curve.as_any();
+    if any.is::<Line>() {
+        let [low, high] = [range.start, range.end].map(|t| curve.point_at(t));
+        let (low, high) = (low.ok()?, high.ok()?);
+        let way = (high - low).normalize().ok()?;
+        let (kept, on) = if at_high_end {
+            (low, way)
+        } else {
+            (high, -way)
+        };
+        let long = to - kept;
+        let straight = long.dot(&on) > 0.0 && long.cross(&on).magnitude() <= near;
+        return straight.then(|| {
+            let (from, to) = if at_high_end { (kept, to) } else { (to, kept) };
+            Box::new(Line::new(from, to)) as Box<dyn Curve>
+        });
+    }
+    let arc = any.downcast_ref::<Arc>()?;
+    let spoke = to - arc.center;
+    let off = spoke
+        .dot(&arc.normal)
+        .abs()
+        .max((spoke.magnitude() - arc.radius).abs());
+    if off > near {
+        return None;
+    }
+    let angle_at = |t: f64| arc.start_angle + arc.sweep_angle * t;
+    let (low, high) = (angle_at(range.start), angle_at(range.end));
+    let across = arc.normal.cross(&arc.x_axis);
+    let angle = spoke.dot(&across).atan2(spoke.dot(&arc.x_axis));
+    let past = |end: f64| (angle - end + PI).rem_euclid(TAU) - PI;
+    let (low, high) = if at_high_end {
+        (low, high + past(high))
+    } else {
+        (low + past(low), high)
+    };
+    let sweep = high - low;
+    let grows = sweep * arc.sweep_angle > 0.0 && sweep.abs() < TAU;
+    grows.then(|| {
+        Box::new(Arc {
+            start_angle: low,
+            sweep_angle: sweep,
+            range: ParameterRange::new(0.0, 1.0),
+            ..arc.clone()
+        }) as Box<dyn Curve>
+    })
+}
+
+/// Insert `cap_edge` into the loop of `face_id` that has just opened up
+/// between `vertex_a` and `vertex_b`, at the unique site where it has.
 ///
 /// After `splice_face_along_edge` has run on F1 and F2, the
 /// perpendicular face F3 (or F4) has two consecutive loop edges whose
@@ -772,13 +976,11 @@ fn insert_cap_into_face_loop(
     vertex_a: VertexId,
     vertex_b: VertexId,
 ) -> OperationResult<()> {
-    let loop_id = {
-        let face = model
-            .faces
-            .get(face_id)
-            .ok_or_else(|| OperationError::InvalidGeometry(format!("Face {} missing", face_id)))?;
-        face.outer_loop
-    };
+    let loops = model
+        .faces
+        .get(face_id)
+        .ok_or_else(|| OperationError::InvalidGeometry(format!("Face {} missing", face_id)))?
+        .all_loops();
 
     let (cap_start, cap_end) = {
         let cap = model.edges.get(cap_edge).ok_or_else(|| {
@@ -790,19 +992,13 @@ fn insert_cap_into_face_loop(
     // Find the discontinuity site: consecutive loop entries (i, i+1)
     // where the trailing-traversal vertex of i and the leading-
     // traversal vertex of i+1 are the (vertex_a, vertex_b) pair.
-    let (insert_at, cap_orient) = {
+    let mut found: Option<(LoopId, usize, bool)> = None;
+    for loop_id in loops {
         let lp = model
             .loops
             .get(loop_id)
             .ok_or_else(|| OperationError::InvalidGeometry(format!("Loop {} missing", loop_id)))?;
         let n = lp.edges.len();
-        if n < 3 {
-            return Err(OperationError::InvalidGeometry(format!(
-                "Face {} loop has only {} edges; blend cap insertion needs ≥3",
-                face_id, n
-            )));
-        }
-        let mut found: Option<(usize, bool)> = None;
         for i in 0..n {
             let j = (i + 1) % n;
             let trailing_i = traversal_terminal(model, lp.edges[i], lp.orientations[i], true)?;
@@ -813,21 +1009,23 @@ fn insert_cap_into_face_loop(
             let matches_pair_a = trailing_i == vertex_a && leading_j == vertex_b;
             let matches_pair_b = trailing_i == vertex_b && leading_j == vertex_a;
 
-            if (matches_pair_a || matches_pair_b) && (matches_forward || matches_backward) {
+            if n > 1
+                && found.is_none()
+                && (matches_pair_a || matches_pair_b)
+                && (matches_forward || matches_backward)
+            {
                 // Insertion site found. Insert cap with the orientation
                 // that takes us from trailing_i to leading_j.
-                let cap_orient = matches_forward;
-                found = Some((j, cap_orient));
-                break;
+                found = Some((loop_id, j, matches_forward));
             }
         }
-        found.ok_or_else(|| {
-            OperationError::InvalidGeometry(format!(
-                "Face {}: no discontinuity site for cap edge {} between vertices {} and {}",
-                face_id, cap_edge, vertex_a, vertex_b
-            ))
-        })?
-    };
+    }
+    let (loop_id, insert_at, cap_orient) = found.ok_or_else(|| {
+        OperationError::InvalidGeometry(format!(
+            "Face {}: no discontinuity site for cap edge {} between vertices {} and {}",
+            face_id, cap_edge, vertex_a, vertex_b
+        ))
+    })?;
 
     let lp = model
         .loops

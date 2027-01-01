@@ -5,6 +5,7 @@
 //! that is left open in every face round the corner is bridged by the curves the
 //! ball touches that face along.
 
+use super::rig::Ring;
 use super::roll::{End, Support};
 use super::CornerPlan;
 use crate::math::{Point3, Tolerance, Vector3};
@@ -20,21 +21,57 @@ use crate::primitives::surface::{Cylinder, Sphere, Surface};
 use crate::primitives::topology_builder::BRepModel;
 use crate::primitives::vertex::VertexId;
 use std::collections::HashMap;
+use std::f64::consts::TAU;
 
 /// One ring edge's ordinary fillet, seen from this corner.
-struct Strip {
-    face: FaceId,
+pub(super) struct Strip {
+    pub(super) face: FaceId,
     /// Its long edges on the face before and the face after, and the arc that
     /// closed it here.
-    long: [EdgeId; 2],
-    cap: EdgeId,
+    pub(super) long: [EdgeId; 2],
+    pub(super) cap: EdgeId,
     /// Vertices it ended on here before.
-    old: [VertexId; 2],
+    pub(super) old: [VertexId; 2],
+}
+
+impl Strip {
+    /// The fillet of edge `i` of `ring`.
+    pub(super) fn of(
+        ring: &Ring,
+        i: usize,
+        surgeries: &[BlendEdgeSurgery],
+        fillet_of: &HashMap<EdgeId, FaceId>,
+    ) -> OperationResult<Self> {
+        let edge = ring.edges[i];
+        let missing = || broken(format!("edge {edge} has no fillet to join"));
+        let s = surgeries
+            .iter()
+            .find(|s| s.original_edge == edge)
+            .ok_or_else(missing)?;
+        let face = *fillet_of.get(&edge).ok_or_else(missing)?;
+        let (cap, v1, v2) = if s.original_v0 == ring.vertex {
+            (s.cap_v0_edge, s.v_t1_start, s.v_t2_start)
+        } else {
+            (s.cap_v1_edge, s.v_t1_end, s.v_t2_end)
+        };
+        let before = ring.faces[(i + ring.len() - 1) % ring.len()];
+        let (long, old) = if s.face1 == before {
+            ([s.trim1_edge, s.trim2_edge], [v1, v2])
+        } else {
+            ([s.trim2_edge, s.trim1_edge], [v2, v1])
+        };
+        Ok(Self {
+            face,
+            long,
+            cap,
+            old,
+        })
+    }
 }
 
 pub(super) struct Work<'m> {
     pub(super) model: &'m mut BRepModel,
-    at: Vector3,
+    pub(super) at: Vector3,
     same: f64,
     points: Vec<(Point3, VertexId)>,
     /// Curves the ball touches each support along.
@@ -85,6 +122,11 @@ impl Work<'_> {
         let v = self.model.vertices.add(p.x, p.y, p.z);
         self.points.push((p, v));
         v
+    }
+
+    /// Takes `v` for the vertex at `p` from the corner.
+    pub(super) fn take_up(&mut self, p: Vector3, v: VertexId) {
+        self.points.push((p + self.at, v));
     }
 
     pub(super) fn edge(&mut self, curve: Box<dyn Curve>, from: Vector3, to: Vector3) -> EdgeId {
@@ -278,7 +320,7 @@ impl CornerPlan {
         let ball = self.rig.ball;
         let mut strips = Vec::with_capacity(n);
         for i in 0..n {
-            strips.push(self.strip(i, surgeries, fillet_of)?);
+            strips.push(Strip::of(&self.ring, i, surgeries, fillet_of)?);
         }
         let mut w = Work::new(model, self.ring.at, super::roll::JOIN * ball);
 
@@ -352,7 +394,7 @@ impl CornerPlan {
             }
         }
         if let [(_, c), ..] = rest[..] {
-            faces.push(self.ball_piece(&mut w, c, rest.iter().map(|r| r.0).collect())?);
+            faces.push(w.ball_piece(c, ball, -self.side, rest.iter().map(|r| r.0).collect())?);
         }
 
         // Close every face round the corner.
@@ -379,56 +421,27 @@ impl CornerPlan {
         finish(w.model, solid, &faces, touched, old.collect())?;
         Ok(faces)
     }
+}
 
-    fn strip(
-        &self,
-        i: usize,
-        surgeries: &[BlendEdgeSurgery],
-        fillet_of: &HashMap<EdgeId, FaceId>,
-    ) -> OperationResult<Strip> {
-        let edge = self.ring.edges[i];
-        let missing = || broken(format!("edge {edge} has no fillet to join"));
-        let s = surgeries
-            .iter()
-            .find(|s| s.original_edge == edge)
-            .ok_or_else(missing)?;
-        let face = *fillet_of.get(&edge).ok_or_else(missing)?;
-        let (cap, v1, v2) = if s.original_v0 == self.vertex {
-            (s.cap_v0_edge, s.v_t1_start, s.v_t2_start)
-        } else {
-            (s.cap_v1_edge, s.v_t1_end, s.v_t2_end)
-        };
-        let before = self.ring.faces[self.rig.before(i)];
-        let (long, old) = if s.face1 == before {
-            ([s.trim1_edge, s.trim2_edge], [v1, v2])
-        } else {
-            ([s.trim2_edge, s.trim1_edge], [v2, v1])
-        };
-        Ok(Strip {
-            face,
-            long,
-            cap,
-            old,
-        })
-    }
-
-    /// The piece of the resting ball between the three patches.
-    fn ball_piece(
-        &self,
-        w: &mut Work<'_>,
+impl Work<'_> {
+    /// The piece of the ball `ball` about `c` that `arcs` go round; `side` is +1
+    /// where the material is on the ball's own side of it.
+    pub(super) fn ball_piece(
+        &mut self,
         c: Vector3,
+        ball: f64,
+        side: f64,
         arcs: Vec<EdgeId>,
     ) -> OperationResult<FaceId> {
-        let ball = self.rig.ball;
-        // Walk the three arcs into one ring.
+        // Walk the arcs into one ring.
         let mut left = arcs;
         let first = left.pop().ok_or_else(|| broken("the ball has no edge"))?;
         let mut ring = vec![(first, true)];
-        let mut here = w.ends(first, true)?.1;
+        let mut here = self.ends(first, true)?.1;
         while !left.is_empty() {
             let mut next = None;
             for (i, &e) in left.iter().enumerate() {
-                let (a, b) = w.ends(e, true)?;
+                let (a, b) = self.ends(e, true)?;
                 if a == here || b == here {
                     next = Some((i, a == here, if a == here { b } else { a }));
                     break;
@@ -438,39 +451,37 @@ impl CornerPlan {
             ring.push((left.remove(i), forward));
             here = to;
         }
-        if here != w.ends(first, true)?.0 {
+        if here != self.ends(first, true)?.0 {
             return Err(broken("the ball's edges do not close"));
         }
         let mut corners = Vec::with_capacity(ring.len());
         for &(e, forward) in &ring {
-            let v = w.ends(e, forward)?.0;
-            let p = w
+            let v = self.ends(e, forward)?.0;
+            let p = self
                 .points
                 .iter()
                 .find(|(_, id)| *id == v)
                 .ok_or_else(|| broken("a corner of the ball is missing"))?
                 .0;
-            corners.push(p - w.at - c);
+            corners.push(p - self.at - c);
         }
         let mid = corners
             .iter()
             .fold(Vector3::ZERO, |s, &p| s + p)
             .normalize()
             .map_err(numeric)?;
-        let outward = mid * -self.side;
+        let outward = mid * side;
         let turn = (corners[1] - corners[0]).cross(&(corners[2] - corners[1]));
-        let sphere =
-            Sphere::with_orientation(c + w.at, ball, -mid, mid.perpendicular()).map_err(numeric)?;
-        w.face(
+        let sphere = Sphere::with_orientation(c + self.at, ball, -mid, mid.perpendicular())
+            .map_err(numeric)?;
+        self.face(
             Box::new(sphere),
             wound(ring, turn.dot(&outward) > 0.0),
             c + mid * ball,
             outward,
         )
     }
-}
 
-impl Work<'_> {
     /// Moves one end of a straight edge to `p`.
     pub(super) fn restart(
         &mut self,
@@ -509,6 +520,73 @@ impl Work<'_> {
         e.curve_id = curve;
         e.param_range = ParameterRange::unit();
         e.invalidate_length_cache();
+        Ok(())
+    }
+
+    /// Moves one end of an arc about `centre` to `p` on its circle.
+    pub(super) fn restart_arc(
+        &mut self,
+        edge: EdgeId,
+        old: VertexId,
+        new: VertexId,
+        p: Vector3,
+        centre: Vector3,
+    ) -> OperationResult<()> {
+        let (start, end) = self.span(edge, old)?;
+        let way = super::joint::leaving(self.model, edge, old)
+            .ok_or_else(|| broken("a round's border goes nowhere"))?;
+        let ahead = (start - centre).cross(&way).normalize().map_err(numeric)?;
+        let (from, end) = (p - centre, end - centre);
+        let left = ahead.dot(&from.cross(&end)).atan2(from.dot(&end));
+        let left = left.rem_euclid(TAU);
+        let far = ahead.cross(&from) * left.sin() + from * left.cos();
+        let e = self.model.edges.get_mut(edge);
+        let e = e.ok_or_else(|| broken("a round has lost a border"))?;
+        let (axis, start) = if e.start_vertex == old {
+            e.start_vertex = new;
+            (ahead, from)
+        } else if e.end_vertex == old {
+            e.end_vertex = new;
+            (-ahead, far)
+        } else {
+            return Err(broken("a round does not end at the corner"));
+        };
+        let arc = Arc::with_x_axis(centre + self.at, axis, start, from.magnitude(), 0.0, left);
+        e.curve_id = self.model.curves.add(Box::new(arc.map_err(numeric)?));
+        e.param_range = ParameterRange::unit();
+        e.invalidate_length_cache();
+        Ok(())
+    }
+
+    /// Ends `edge` at the vertex `new` in place of `old`, which is there already.
+    pub(super) fn end_at(
+        &mut self,
+        edge: EdgeId,
+        old: VertexId,
+        new: VertexId,
+    ) -> OperationResult<()> {
+        let at = |v: VertexId| {
+            self.model
+                .vertices
+                .get(v)
+                .map(|v| Vector3::from(v.position))
+        };
+        let apart = at(old).zip(at(new)).map(|(a, b)| (a - b).magnitude());
+        if !apart.is_some_and(|d| d <= self.model.tolerance.distance()) {
+            return Err(broken("two blends do not end at one place"));
+        }
+        let e = self
+            .model
+            .edges
+            .get_mut(edge)
+            .ok_or_else(|| broken("a fillet has lost an edge"))?;
+        if e.start_vertex == old {
+            e.start_vertex = new;
+        } else if e.end_vertex == old {
+            e.end_vertex = new;
+        } else {
+            return Err(broken("a fillet does not end at the corner"));
+        }
         Ok(())
     }
 
@@ -573,6 +651,22 @@ impl Work<'_> {
             .get(face)
             .map(|f| f.outer_loop)
             .ok_or_else(|| broken("a face is missing"))
+    }
+
+    /// Removes `edge` from the boundary of `face` it is in; returns that and
+    /// where it was.
+    pub(super) fn take_from(
+        &mut self,
+        face: FaceId,
+        edge: EdgeId,
+    ) -> OperationResult<(LoopId, usize)> {
+        let loops = self.model.faces.get(face).map(|f| f.all_loops());
+        let lp = loops.into_iter().flatten().find(|&l| {
+            let l = self.model.loops.get(l);
+            l.is_some_and(|l| l.edges.contains(&edge))
+        });
+        let lp = lp.ok_or_else(|| broken("a face has lost an edge"))?;
+        Ok((lp, self.take_out(lp, edge)?))
     }
 
     /// Removes `edge` from `lp`; returns where it was.

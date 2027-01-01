@@ -8,10 +8,11 @@
 //! by what it declares.
 
 use std::collections::HashMap;
+use std::f64::consts::TAU;
 use std::sync::Arc;
 
 use super::arrange::{direction_angle, Geometry, Half};
-use super::carrier::{Carrier, Patch};
+use super::carrier::{Carrier, Cell, Patch};
 use super::piece::{PieceShape, SAMPLES};
 use super::sheet::Sheet;
 use super::surface::unit;
@@ -51,7 +52,14 @@ pub(crate) struct SheetGeo {
     /// Whether `u` is drawn backwards: the face looks against the patch's
     /// normal `S_u × S_v`.
     mirrored: bool,
+    /// The patch's parameter ranges, where it closes on itself in `v`: it is
+    /// then drawn as a ring, `v` the turn, and has no seam.
+    ring: Option<Cell>,
 }
+
+/// The ring's inner radius; it is two wide.
+const INNER: f64 = 1.0;
+const WIDE: f64 = 2.0;
 
 /// A piece to draw: its index, its shape, and the points of its first and
 /// last vertex.
@@ -69,7 +77,7 @@ pub(crate) fn foot(
 ) -> Option<Vector2> {
     let d = sheet.domain();
     let on = |guess: Vector2| {
-        let uv = sheet.image(p, guess)?;
+        let uv = sheet.home(sheet.image(p, guess)?);
         let own = Vector2::new(uv.x.clamp(d.u.0, d.u.1), uv.y.clamp(d.v.0, d.v.1));
         (sheet.point(uv).distance(&p) <= within).then(|| (uv, sheet.point(own).distance(&p)))
     };
@@ -204,10 +212,26 @@ impl SheetGeo {
         Ok(SheetGeo {
             pieces: all,
             mirrored,
+            ring: sheet.goes_round().then(|| sheet.domain()),
         })
     }
 
-    /// Whether the drawn point `q` is inside `loops`, a step in each parameter
+    /// How long a step along each axis of the drawing is on the surface at
+    /// `uv`, where its derivatives are `du` and `dv`; of a ring, whose axes
+    /// are neither parameter's, the least a step any way is.
+    pub(crate) fn size(&self, uv: Vector2, du: Vector3, dv: Vector3) -> (f64, f64) {
+        let Some(d) = &self.ring else {
+            return (du.magnitude(), dv.magnitude());
+        };
+        let out = INNER + WIDE * (uv.x - d.u.0) / (d.u.1 - d.u.0);
+        let across = du.magnitude() * (d.u.1 - d.u.0) / WIDE;
+        let round = dv.magnitude() * (d.v.1 - d.v.0) / (TAU * out);
+        let lean = 1.0 - du.dot(&dv).abs() / (du.magnitude() * dv.magnitude());
+        let least = across.min(round) * lean.max(0.0).sqrt();
+        (least, least)
+    }
+
+    /// Whether the drawn point `q` is inside `loops`, a step along each axis
     /// being `size` long there; `None` where the chords do not tell, or it is
     /// within `room` of them.
     pub(crate) fn holds(
@@ -256,8 +280,35 @@ impl SheetGeo {
         Some(turns.abs() > std::f64::consts::PI)
     }
 
-    /// A drawn point's parameters, and back.
-    pub(crate) fn turned(&self, q: Vector2) -> Vector2 {
+    /// Where the parameters `uv` are drawn.
+    pub(crate) fn place(&self, uv: Vector2) -> Vector2 {
+        self.seen(match &self.ring {
+            Some(d) => {
+                let out = INNER + WIDE * (uv.x - d.u.0) / (d.u.1 - d.u.0);
+                let (s, c) = (TAU * (uv.y - d.v.0) / (d.v.1 - d.v.0)).sin_cos();
+                Vector2::new(out * c, out * s)
+            }
+            None => uv,
+        })
+    }
+
+    /// The parameters of the drawn point `q`.
+    pub(crate) fn params(&self, q: Vector2) -> Vector2 {
+        let q = self.seen(q);
+        match &self.ring {
+            Some(d) => {
+                let turn = q.y.atan2(q.x).rem_euclid(TAU) / TAU;
+                Vector2::new(
+                    d.u.0 + (d.u.1 - d.u.0) * (q.magnitude() - INNER) / WIDE,
+                    d.v.0 + (d.v.1 - d.v.0) * turn,
+                )
+            }
+            None => q,
+        }
+    }
+
+    /// `q` seen from the side the face looks to, or back.
+    fn seen(&self, q: Vector2) -> Vector2 {
         if self.mirrored {
             Vector2::new(-q.x, q.y)
         } else {
@@ -276,7 +327,7 @@ impl Geometry for SheetGeo {
             .iter()
             .chain(&d.image)
             .chain(&to)
-            .map(|&q| self.turned(q))
+            .map(|&q| self.place(q))
             .collect();
         if !h.fwd {
             out.reverse();
@@ -293,9 +344,9 @@ impl Geometry for SheetGeo {
         } else {
             (d.ends[1], d.near[1])
         };
-        let o = self.turned(from);
+        let o = self.place(from);
         let angle = |q: Vector2| {
-            let q = self.turned(q);
+            let q = self.place(q);
             direction_angle(Vector2::new(q.x - o.x, q.y - o.y)).unwrap_or(0.0)
         };
         (angle(near[0]), angle(near[1]))
@@ -336,8 +387,8 @@ impl Trimmed {
             if across < tol::TANGENT {
                 return None;
             }
-            let size = (du.magnitude(), dv.magnitude());
-            let q = self.geo.turned(met.uv);
+            let size = self.geo.size(met.uv, du, dv);
+            let q = self.geo.place(met.uv);
             let room = drawn_length(2.0 * self.apart / across, du, dv)?;
             count += usize::from(self.geo.holds(&self.loops, q, size, room)?);
         }

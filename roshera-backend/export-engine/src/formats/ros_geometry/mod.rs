@@ -95,10 +95,12 @@ impl RosGeometry {
 
     /// The kernel's model, or why it cannot be built.
     pub fn to_model(&self, by: Reading) -> Result<BRepModel, ExportError> {
-        match self {
+        let mut model = match self {
             Self::Snapshot(s) => s.to_model(by),
             Self::Rows(r) => restore::restore(r),
-        }
+        }?;
+        restore::turn_the_twice_turned(&mut model);
+        Ok(model)
     }
 }
 

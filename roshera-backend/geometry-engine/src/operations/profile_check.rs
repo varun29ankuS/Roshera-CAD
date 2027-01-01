@@ -182,7 +182,7 @@ fn line_integrals(a: [f64; 2], b: [f64; 2]) -> LoopIntegrals {
 /// Signed sweep of a typed arc, by the SAME convention the kernel builds it
 /// with (`extrude::build_analytic_loop`): CCW positive, equal angles a full
 /// turn.
-fn arc_sweep(start_angle: f64, end_angle: f64, ccw: bool) -> f64 {
+pub(super) fn arc_sweep(start_angle: f64, end_angle: f64, ccw: bool) -> f64 {
     let delta = if ccw {
         (end_angle - start_angle).rem_euclid(TAU)
     } else {
@@ -194,6 +194,39 @@ fn arc_sweep(start_angle: f64, end_angle: f64, ccw: bool) -> f64 {
     } else {
         -delta
     }
+}
+
+/// How often a stretch is halved before its integrals are taken as they are.
+const HALVINGS: usize = 12;
+/// How much an integral may change by when its stretch is halved and be
+/// settled, a share of what a square, or a cube, of the curve's size is.
+const SETTLED: f64 = 1e-12;
+
+/// The integrals of a piece over `range`, found as `whole` in one go, on
+/// halves of it until halving changes nothing; `size` is the curve's largest
+/// coordinate.
+fn settled(
+    range: (f64, f64),
+    whole: LoopIntegrals,
+    size: f64,
+    halvings: usize,
+    at: &impl Fn(f64) -> ([f64; 2], [f64; 2]),
+) -> LoopIntegrals {
+    let mid = 0.5 * (range.0 + range.1);
+    let (low, high) = ((range.0, mid), (mid, range.1));
+    let (a, b) = (quadrature(low.0, low.1, at), quadrature(high.0, high.1, at));
+    let mut both = a;
+    both.add(b);
+    let still = |x: f64, y: f64, of: f64| (x - y).abs() <= SETTLED * of;
+    let done = still(both.area, whole.area, size.powi(2))
+        && still(both.mx, whole.mx, size.powi(3))
+        && still(both.my, whole.my, size.powi(3));
+    if done || halvings == 0 {
+        return both;
+    }
+    let mut out = settled(low, a, size, halvings - 1, at);
+    out.add(settled(high, b, size, halvings - 1, at));
+    out
 }
 
 fn edge_integrals(edge: &ProfileEdge) -> Result<LoopIntegrals, String> {
@@ -246,32 +279,64 @@ fn edge_integrals(edge: &ProfileEdge) -> Result<LoopIntegrals, String> {
             let w = weights
                 .clone()
                 .unwrap_or_else(|| vec![1.0; control_points.len()]);
+            // Clamped, so that every knot span is the curve's: a periodic
+            // spline's knots run past both ends of it.
             let curve = crate::math::nurbs::NurbsCurve::new(cps, w, knots.clone(), *degree)
+                .and_then(|c| c.clamped().map_err(|_| "its knots do not hold it"))
                 .map_err(|e| format!("NURBS profile edge: {e}"))?;
-            // Every non-empty knot span, each split in two and integrated
-            // by 8 Gauss-Legendre points (exact for the polynomial case up
-            // to degree 7 in the integrand; to rounding for the rational).
+            // Every non-empty knot span by 8 Gauss-Legendre points on ever
+            // shorter pieces: a rational's weights may gather its bend in a
+            // small part of a span.
+            let size = (control_points.iter().flatten()).fold(0.0, |m: f64, c| m.max(c.abs()));
             let mut out = LoopIntegrals::default();
-            for pair in knots.windows(2) {
+            for pair in curve.knots.values().windows(2) {
                 let (k0, k1) = (pair[0], pair[1]);
                 if !(k1 > k0) {
                     continue;
                 }
-                let km = (k0 + k1) / 2.0;
-                for (t0, t1) in [(k0, km), (km, k1)] {
-                    out.add(quadrature(t0, t1, |t| {
-                        let p = curve.evaluate_derivatives(t, 1);
-                        let d = p.derivative1.unwrap_or(Vector3::new(0.0, 0.0, 0.0));
-                        ([p.point.x, p.point.y], [d.x, d.y])
-                    }));
-                }
+                let at = |t: f64| {
+                    let p = curve.evaluate_derivatives(t, 1);
+                    let d = p.derivative1.unwrap_or(Vector3::new(0.0, 0.0, 0.0));
+                    ([p.point.x, p.point.y], [d.x, d.y])
+                };
+                out.add(settled(
+                    (k0, k1),
+                    quadrature(k0, k1, at),
+                    size,
+                    HALVINGS,
+                    &at,
+                ));
             }
             Ok(out)
         }
     }
 }
 
+/// The area of `region` and its first moments, `[∫ dA, ∫ x dA, ∫ y dA]`.
+pub(super) fn area_and_moments(region: &ProfileRegion) -> Result<[f64; 3], String> {
+    let outer = loop_integrals(&region.outer)?;
+    let mut out = [outer.area, outer.mx, outer.my];
+    for hole in &region.holes {
+        let h = loop_integrals(hole)?;
+        for (sum, x) in out.iter_mut().zip([h.area, h.mx, h.my]) {
+            *sum -= x;
+        }
+    }
+    Ok(out)
+}
+
+/// The integrals of `lp` walked counter-clockwise, whichever way it is given.
 fn loop_integrals(lp: &ProfileLoop) -> Result<LoopIntegrals, String> {
+    walked(lp).map(LoopIntegrals::ccw)
+}
+
+/// The area a loop goes round, below nothing where it is walked clockwise.
+pub(super) fn signed_area(lp: &ProfileLoop) -> Result<f64, String> {
+    walked(lp).map(|l| l.area)
+}
+
+/// The integrals of `lp` as it is walked.
+fn walked(lp: &ProfileLoop) -> Result<LoopIntegrals, String> {
     let mut out = LoopIntegrals::default();
     match lp {
         ProfileLoop::Polygon(poly) => {
@@ -291,7 +356,7 @@ fn loop_integrals(lp: &ProfileLoop) -> Result<LoopIntegrals, String> {
     if !(out.area.is_finite() && out.mx.is_finite() && out.my.is_finite()) {
         return Err("a loop's area is not finite".to_string());
     }
-    Ok(out.ccw())
+    Ok(out)
 }
 
 /// Predict a profile extrude: `regions` swept `distance` along `direction`
@@ -645,6 +710,24 @@ mod tests {
         let predicted =
             predict_extrude(&regions, 5.0, Vector3::new(0.0, 0.0, 1.0), u, v).expect("predict");
         (model, solid, predicted)
+    }
+
+    /// The quarter circle again, run through at a speed that differs six
+    /// hundredfold from end to end: the same area and moments.
+    #[test]
+    fn a_curve_run_through_unevenly_has_its_own_area() {
+        for lump in [1.0, 25.0] {
+            let quarter = ProfileEdge::Nurbs {
+                degree: 2,
+                control_points: vec![[3.0, 0.0], [3.0, 3.0], [0.0, 3.0]],
+                weights: Some(vec![1.0, lump * 0.5_f64.sqrt(), lump * lump]),
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            };
+            let got = edge_integrals(&quarter).expect("integrals");
+            assert!((got.area - PI * 9.0 / 4.0).abs() < 1e-11, "{lump}: {got:?}");
+            assert!((got.mx - 9.0).abs() < 1e-11, "{lump}: {got:?}");
+            assert!((got.my - 9.0).abs() < 1e-11, "{lump}: {got:?}");
+        }
     }
 
     #[test]

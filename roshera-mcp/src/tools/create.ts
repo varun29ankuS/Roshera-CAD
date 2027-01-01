@@ -577,4 +577,156 @@ export function registerCreateTools(server: ToolHost) {
       }
     },
   );
+
+  server.tool(
+    "height_field",
+    "Block whose top is a smooth spline surface over a grid of control " +
+      "heights: crowned pads, dished plates, terrain. Flat base and sides.",
+    {
+      size: z.array(z.number()).length(2).describe("[x, y] size of the base (mm)"),
+      heights: z
+        .array(z.array(z.number()).min(2))
+        .min(2)
+        .describe("control heights (mm), heights[i][j] with i along x, j along y"),
+      knots_u: z
+        .array(z.number())
+        .optional()
+        .describe("clamped knots along x; even cubic if omitted"),
+      knots_v: z
+        .array(z.number())
+        .optional()
+        .describe("clamped knots along y; even cubic if omitted"),
+      origin: z
+        .array(z.number())
+        .length(3)
+        .optional()
+        .describe("base corner under heights[0][0] [x,y,z] (mm)"),
+      x_axis: z.array(z.number()).length(3).optional().describe("way the first size runs"),
+      y_axis: z
+        .array(z.number())
+        .length(3)
+        .optional()
+        .describe("way the second size runs, square to x_axis"),
+      name: z.string().optional().describe("display name"),
+    },
+    async (args) => {
+      try {
+        const r = await api("POST", "/api/geometry/height_field", args);
+        const id = r.solid_id ?? (await newestPartId());
+        return await okp(
+          {
+            object_uuid: r.object?.id ?? null, // operand for boolean / transform
+            part_id: id,
+            ...stepOf(r),
+            triangles: r?.stats?.triangle_count ?? null,
+            placement: id !== null ? await placement(id) : null,
+          },
+          id,
+        );
+      } catch (e) {
+        return fail(e);
+      }
+    },
+  );
+
+  const outer = z
+    .array(z.any())
+    .min(1)
+    .describe(
+      "outer loop: corners [x,y], or edges in walk order {kind:'line',start,end} | " +
+        "{kind:'arc',center,radius,start_angle,end_angle,ccw} (radians) | " +
+        "{kind:'circle',center,radius} | {kind:'nurbs',degree,control_points,weights,knots}",
+    );
+  const holes = z.array(z.array(z.any())).optional().describe("hole loops, each as outer");
+
+  server.tool(
+    "scaled_loft",
+    "Outline joined by straight lines to its scaled copy: " +
+      "drafted bosses, funnels, stumps. Exact walls.",
+    {
+      outer,
+      holes,
+      height: z.number().positive().describe("how far up the copy stands (mm)"),
+      scale: z.number().positive().describe("the copy's size, 1 = the outline's"),
+      about: z
+        .array(z.number())
+        .length(2)
+        .optional()
+        .describe("point [x,y] the copy is drawn about; [0,0] if omitted"),
+      origin: z
+        .array(z.number())
+        .length(3)
+        .optional()
+        .describe("where [0,0] of the outline is [x,y,z] (mm)"),
+      x_axis: z.array(z.number()).length(3).optional().describe("the outline's x"),
+      y_axis: z
+        .array(z.number())
+        .length(3)
+        .optional()
+        .describe("the outline's y, square to x_axis; up is x × y"),
+      name: z.string().optional().describe("display name"),
+    },
+    async (args) => {
+      try {
+        const r = await api("POST", "/api/geometry/scaled_loft", args);
+        const id = r.solid_id ?? (await newestPartId());
+        return await okp(
+          {
+            object_uuid: r.object?.id ?? null, // operand for boolean / transform
+            part_id: id,
+            ...stepOf(r),
+            triangles: r?.stats?.triangle_count ?? null,
+            placement: id !== null ? await placement(id) : null,
+          },
+          id,
+        );
+      } catch (e) {
+        return fail(e);
+      }
+    },
+  );
+
+  server.tool(
+    "path_sweep",
+    "Outline following a smooth spline in space: bent bars, tubes, " +
+      "handles, ducts. Says how far its walls are off.",
+    {
+      outer,
+      holes,
+      path: z
+        .object({
+          control_points: z.array(z.array(z.number()).length(3)).min(2),
+          degree: z.number().int().optional(),
+          knots: z.array(z.number()).optional(),
+          weights: z.array(z.number()).optional(),
+        })
+        .describe("spline the outline follows, starting at its [0,0]; an even clamped cubic if only points"),
+      x_axis: z
+        .array(z.number())
+        .length(3)
+        .optional()
+        .describe("which way the outline's x points at the start; any if omitted"),
+      twist_deg: z.number().optional().describe("turn about the path by its end (degrees)"),
+      name: z.string().optional().describe("display name"),
+    },
+    async (args) => {
+      try {
+        const r = await api("POST", "/api/geometry/path_sweep", args);
+        const id = r.solid_id ?? (await newestPartId());
+        return await okp(
+          {
+            object_uuid: r.object?.id ?? null, // operand for boolean / transform
+            part_id: id,
+            ...stepOf(r),
+            walls_off_by_mm: r.walls_off_by_mm ?? null,
+            triangles: r?.stats?.triangle_count ?? null,
+            placement: id !== null ? await placement(id) : null,
+          },
+          id,
+        );
+      } catch (e) {
+        return fail(e);
+      }
+    },
+  );
 }

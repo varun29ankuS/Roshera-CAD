@@ -209,16 +209,28 @@ pub async fn register(
 pub struct AccountSetup {
     /// Nobody has an account yet: the screen offers to make the first one.
     pub needs_first_account: bool,
+    /// One person's own app: there will be no second account to ask for.
+    pub one_account: bool,
 }
 
-/// `GET /api/auth/setup` -- does this server still wait for its first account?
+/// `GET /api/auth/setup` -- does this server still wait for its first account,
+/// and is it one person's own?
 /// Public, and says nothing else about the accounts there are.
 pub async fn account_setup(
     State(state): State<AppState>,
 ) -> std::result::Result<Json<AccountSetup>, StatusCode> {
+    setup_on(&state, crate::home::is_single_user()).await
+}
+
+/// [`account_setup`], of one person's app where `one_account`.
+pub(crate) async fn setup_on(
+    state: &AppState,
+    one_account: bool,
+) -> std::result::Result<Json<AccountSetup>, StatusCode> {
     match state.database.has_users().await {
         Ok(any) => Ok(Json(AccountSetup {
             needs_first_account: !any,
+            one_account,
         })),
         Err(e) => {
             error!("could not look for accounts: {e:?}");

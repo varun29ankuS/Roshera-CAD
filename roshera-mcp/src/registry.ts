@@ -301,6 +301,9 @@ interface ToolMeta {
 
 const EXPERIMENTAL = new Set<string>([
   "nurbs_loft",
+  "height_field",
+  "scaled_loft",
+  "path_sweep",
   "drill_pattern",
   "timeline_mould",
   "bind_parameter_name",
@@ -389,6 +392,9 @@ const BENCH_OF: Record<string, Bench> = {
   part_rename: "core",
   revolve: "core",
   nurbs_loft: "core",
+  height_field: "core",
+  scaled_loft: "core",
+  path_sweep: "core",
   shell: "core",
   fillet_edges: "core",
   chamfer_edges: "core",

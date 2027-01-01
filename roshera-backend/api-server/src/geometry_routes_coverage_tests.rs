@@ -418,6 +418,190 @@ async fn cone_volume_matches_analytic_formula() {
 }
 
 // =====================================================================
+// height_field
+// =====================================================================
+
+/// The volume under a field of heights is its integral: the even cubic over
+/// four heights each way weighs every one of them the same.
+#[tokio::test]
+async fn height_field_closes_sound_with_the_volume_of_its_heights() {
+    let state = make_test_state().await;
+    let heights = [
+        [5.0, 6.0, 5.5, 5.0],
+        [6.0, 8.0, 7.0, 6.0],
+        [5.5, 7.5, 8.0, 6.5],
+        [5.0, 6.0, 6.5, 5.0],
+    ];
+    let (status, body) = dispatch(
+        &state,
+        post(
+            "/api/geometry/height_field",
+            json!({ "size": [20.0, 12.0], "heights": heights }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body = {body}");
+    assert_eq!(body["perception"]["sound"].as_bool(), Some(true), "{body}");
+    let want = 240.0 * heights.iter().flatten().sum::<f64>() / 16.0;
+    let solid = body["solid_id"].as_u64().unwrap() as u32;
+    let got = state
+        .model
+        .write()
+        .await
+        .calculate_solid_volume(solid)
+        .unwrap();
+    assert!(
+        (got - want).abs() < 1e-6 * want,
+        "volume {got}, want {want}"
+    );
+}
+
+/// What cannot be built is refused in words that say what is wrong, and
+/// leaves no part behind.
+#[tokio::test]
+async fn height_field_refuses_what_it_cannot_build() {
+    let state = make_test_state().await;
+    for (body, says) in [
+        (json!({ "heights": [[2, 3], [4, 3]] }), "size"),
+        (
+            json!({ "size": [8, 6], "heights": [[2, 3], [4, -1]] }),
+            "row 1, column 1",
+        ),
+        (
+            json!({ "size": [8, 6], "heights": [[2, 3], [4]] }),
+            "one length",
+        ),
+        (
+            json!({ "size": [8, 6], "heights": [[2, "3"], [4, 3]] }),
+            "heights[0][1]",
+        ),
+        (
+            json!({ "size": [8, 6], "heights": [[2, 3], [4, 3]], "knots_u": [0, 1, 1] }),
+            "along x",
+        ),
+        (
+            json!({ "size": [8, 6], "heights": [[2, 3], [4, 3]], "y_axis": [1, 1, 0] }),
+            "square",
+        ),
+    ] {
+        let (status, reply) = dispatch(&state, post("/api/geometry/height_field", body)).await;
+        assert!(status.is_client_error(), "{status}: {reply}");
+        assert!(reply.to_string().contains(says), "{says}: {reply}");
+    }
+    assert_eq!(state.model.read().await.solids.len(), 0);
+}
+
+// =====================================================================
+// scaled_loft, path_sweep
+// =====================================================================
+
+/// The kernel's volume of the part a reply names.
+async fn volume_of(state: &AppState, body: &serde_json::Value) -> f64 {
+    let solid = body["solid_id"].as_u64().unwrap() as u32;
+    let mut model = state.model.write().await;
+    model.calculate_solid_volume(solid).unwrap()
+}
+
+/// A stump's volume from its two ends, with a hole, given by corners and by
+/// typed edges.
+#[tokio::test]
+async fn scaled_loft_closes_sound_with_the_volume_of_a_stump() {
+    let state = make_test_state().await;
+    let (status, body) = dispatch(
+        &state,
+        post(
+            "/api/geometry/scaled_loft",
+            json!({
+                "outer": [[-6, -4], [6, -4], [6, 4], [-6, 4]],
+                "holes": [[{ "kind": "circle", "center": [1, 0], "radius": 2 }]],
+                "height": 9, "scale": 0.5, "about": [1, 0], "origin": [5, 5, 5],
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body = {body}");
+    assert_eq!(body["perception"]["sound"].as_bool(), Some(true), "{body}");
+    let want = (96.0 - 4.0 * std::f64::consts::PI) * 9.0 * 1.75 / 3.0;
+    let got = volume_of(&state, &body).await;
+    assert!((got - want).abs() < 1e-6 * want, "{got}, want {want}");
+}
+
+/// A bar along a straight path of a cubic's four points is a cylinder's
+/// volume, and the reply says how far off its walls are.
+#[tokio::test]
+async fn path_sweep_closes_sound_and_says_how_far_off_it_is() {
+    let state = make_test_state().await;
+    let bar = |points: serde_json::Value| {
+        json!({
+            "outer": [{ "kind": "circle", "center": [0, 0], "radius": 2 }],
+            "path": { "control_points": points },
+        })
+    };
+    let straight = bar(json!([[0, 0, 0], [0, 0, 4], [0, 0, 8], [0, 0, 12]]));
+    let (status, body) = dispatch(&state, post("/api/geometry/path_sweep", straight)).await;
+    assert_eq!(status, StatusCode::OK, "body = {body}");
+    assert_eq!(body["perception"]["sound"].as_bool(), Some(true), "{body}");
+    let want = 48.0 * std::f64::consts::PI;
+    let got = volume_of(&state, &body).await;
+    assert!((got - want).abs() < 1e-6 * want, "{got}, want {want}");
+
+    let bent = bar(json!([[20, 0, 0], [20, 0, 5], [23, 0, 9], [28, 0, 9]]));
+    let (status, body) = dispatch(&state, post("/api/geometry/path_sweep", bent)).await;
+    assert_eq!(status, StatusCode::OK, "body = {body}");
+    assert_eq!(body["perception"]["sound"].as_bool(), Some(true), "{body}");
+    let off = body["walls_off_by_mm"].as_f64().unwrap();
+    assert!(off > 0.0 && off < 1e-6, "{off:e}");
+}
+
+/// What cannot be read or built is refused in words, and leaves no part.
+#[tokio::test]
+async fn lofts_and_sweeps_refuse_what_they_cannot_build() {
+    let state = make_test_state().await;
+    let round = json!([{ "kind": "circle", "center": [0, 0], "radius": 2 }]);
+    let path = json!({ "control_points": [[0, 0, 0], [0, 0, 5], [3, 0, 9], [8, 0, 9]] });
+    for (route, body, says) in [
+        ("scaled_loft", json!({ "height": 3, "scale": 1 }), "outer"),
+        (
+            "scaled_loft",
+            json!({ "outer": round, "scale": 1 }),
+            "height",
+        ),
+        (
+            "scaled_loft",
+            json!({ "outer": round, "height": 3, "scale": 0 }),
+            "a scale above 0",
+        ),
+        (
+            "scaled_loft",
+            json!({ "outer": [{ "kind": "blob" }], "height": 3, "scale": 1 }),
+            "'outer' is no list of edges",
+        ),
+        ("path_sweep", json!({ "outer": round }), "path"),
+        (
+            "path_sweep",
+            json!({ "outer": round, "path": { "control_points": [[0, 0, 0]] } }),
+            "two points or more",
+        ),
+        (
+            "path_sweep",
+            json!({ "outer": round, "path": path, "x_axis": [0, 0, 1] }),
+            "must not run along",
+        ),
+        (
+            "path_sweep",
+            json!({ "outer": [{ "kind": "circle", "center": [0, 0], "radius": 40 }], "path": path }),
+            "bends with a radius of",
+        ),
+    ] {
+        let at = format!("/api/geometry/{route}");
+        let (status, reply) = dispatch(&state, post(&at, body)).await;
+        assert!(status.is_client_error(), "{status}: {reply}");
+        assert!(reply.to_string().contains(says), "{says}: {reply}");
+    }
+    assert_eq!(state.model.read().await.solids.len(), 0);
+}
+
+// =====================================================================
 // nurbs_loft
 // =====================================================================
 

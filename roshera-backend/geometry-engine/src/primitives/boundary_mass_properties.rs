@@ -301,6 +301,14 @@ const POLE_LINE_NODES: usize = 64;
 /// is that far across when the balls overlap by about half its square: at
 /// 1e-5, a hair of 5e-11 of a radius.
 const MIN_POLE_CLEARANCE: f64 = 1e-5;
+
+/// Nearer than this to a torus's axis, as a fraction of its tube radius, a point's
+/// `u` is not told from rounding.
+const ROUND_AXIS: f64 = 1e-8;
+
+/// The furthest a boundary closer than [`MIN_POLE_CLEARANCE`] to a torus's axis may
+/// turn about it between two samples, in radians.
+const MAX_NEAR_TURN: f64 = 0.5;
 /// The pole clearance below which a band of a sphere is integrated about its
 /// own axis instead ([`FacePrep::band_axis`]).
 const NARROW_BAND: f64 = 1e-2;
@@ -860,7 +868,20 @@ pub fn integrate_solid_exact_boundary(
     // the sum does not depend on which came first.
     let mut measured: Vec<Option<Result<FaceOut, BoundaryRefusal>>> = preps
         .par_iter()
-        .map(|prep| (!prep.side_unknown()).then(|| prep.integrate(p0, size, rel, check_size)))
+        .map(|prep| {
+            let measured = || {
+                let out = prep.integrate(p0, size, rel, check_size);
+                if let Err(why) = &out {
+                    let edges: Vec<u32> = prep.segments.iter().map(|s| s.edge_id).collect();
+                    tracing::debug!(
+                        "a {} within edges {edges:?} is not measured: {why:?}",
+                        prep.surface.type_name()
+                    );
+                }
+                out
+            };
+            (!prep.side_unknown()).then(measured)
+        })
         .collect();
     let mut waiting: Vec<usize> = (0..preps.len()).collect();
     while !waiting.is_empty() {
@@ -2121,6 +2142,8 @@ impl<'a> FacePrep<'a> {
         let at_pinch =
             |p: &Point3| pinches.is_some_and(|two| two.iter().any(|q| p.distance(q) <= same));
         let mut pinched = vec![Pinch::default(); self.loops];
+        // How near the axis each loop comes, and its `v` there.
+        let mut nearest = vec![(f64::INFINITY, 0.0); self.loops];
         let mut meets_pinch = vec![false; n];
         let (mut seam_du, mut seam_dv) = (0.0_f64, 0.0_f64);
         // Where the previous trim edge of the same loop ended, lifted.
@@ -2133,10 +2156,17 @@ impl<'a> FacePrep<'a> {
             };
             let mut first = (0.0, 0.0);
             let mut track = [0.0; PRE_SAMPLES + 1];
+            let mut was_close = false;
             for (i, p) in seg.samples.iter().enumerate() {
                 let (mut u, v) = param.invert(p);
                 let mut turns = false;
-                if (*p - centre).cross(&axis).magnitude() <= MIN_POLE_CLEARANCE * tube {
+                let off_axis = (*p - centre).cross(&axis).magnitude();
+                // Near the axis but off it by far more than rounding: a small
+                // circle round it, or a curve that ends on one, has a sound `u`
+                // there. One that goes past does not, and is told by its turn.
+                let close = off_axis <= MIN_POLE_CLEARANCE * tube;
+                let round_it = close && off_axis > ROUND_AXIS * tube && !at_pinch(p);
+                if close && !round_it {
                     let (s0, s1) = match i {
                         0 => (seg.s0, seg.s1),
                         PRE_SAMPLES => (seg.s1, seg.s0),
@@ -2176,6 +2206,9 @@ impl<'a> FacePrep<'a> {
                     Some((pu, pv)) => {
                         let (su, sv) = (wrap(u - pu), wrap(v - pv));
                         let leaves = turns && i == 0;
+                        if i > 0 && (round_it || was_close) && !turns && su.abs() > MAX_NEAR_TURN {
+                            return Err(BoundaryRefusal::SingularBoundary);
+                        }
                         if (su.abs() > 0.75 * PI && !leaves) || sv.abs() > 0.75 * PI {
                             return Err(BoundaryRefusal::SingularBoundary);
                         }
@@ -2199,6 +2232,10 @@ impl<'a> FacePrep<'a> {
                 }
                 track[i] = lifted.1;
                 last = Some(lifted);
+                was_close = round_it;
+                if round_it && off_axis < nearest[l].0 {
+                    nearest[l] = (off_axis, lifted.1);
+                }
                 if tracked(idx) {
                     loop_track[l].push(lifted);
                     loop_v_min[l] = loop_v_min[l].min(lifted.1);
@@ -2238,9 +2275,16 @@ impl<'a> FacePrep<'a> {
 
         // ── A loop that turns at a pinch: its edges and the line at the pinch
         // close it as a disc, so the way along the line is what they leave.
+        // One that only comes near the axis is integrated from there too: `u` is
+        // told badly there, and then nothing hangs on it.
         for (l, at) in pinched.iter().enumerate() {
             match (at.comes, at.leaves) {
-                (0, 0) => continue,
+                (0, 0) => {
+                    if nearest[l].0.is_finite() {
+                        loop_v_min[l] = nearest[l].1;
+                    }
+                    continue;
+                }
                 (1, 1) => {}
                 _ => return Err(BoundaryRefusal::SingularBoundary),
             }
@@ -2369,7 +2413,8 @@ impl<'a> FacePrep<'a> {
         }
 
         // ── Main pass: every trim edge, `v` on its loop's branch, from the
-        // loop's own lowest `v`, or the pinch it turns at.
+        // loop's own lowest `v`, or the pinch it turns at or its place nearest the
+        // axis.
         let tolerances = component_tolerances(param, size, rel);
         let mut loop_vals = vec![[0.0; N]; self.loops];
         let mut err = [0.0; N];
@@ -2739,16 +2784,19 @@ where
     F: FnMut(f64, &mut Vals) -> Result<(), BoundaryRefusal>,
 {
     let (lo, hi) = (s0.min(s1), s0.max(s1));
+    // An edge that begins at a breakpoint begins a rounding off it: no span is between.
+    let nothing = 16.0 * f64::EPSILON * lo.abs().max(hi.abs());
     let mut cuts: Vec<f64> = curve
         .breakpoints()
         .into_iter()
-        .filter(|&t| t > lo && t < hi)
+        .filter(|&t| t - lo > nothing && hi - t > nothing)
         .collect();
     let accuracy = |t: f64| curve.evaluation_accuracy(t);
     if cuts.is_empty() {
         return adaptive(f, s0, s1, tol, &accuracy, INITIAL_PIECES);
     }
     cuts.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+    cuts.dedup_by(|x, y| (*x - *y).abs() <= nothing);
     if s1 < s0 {
         cuts.reverse();
     }
@@ -2870,6 +2918,26 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An edge that ends a rounding past a breakpoint has no span there to halve without end.
+    #[test]
+    fn an_edge_that_ends_a_rounding_past_a_breakpoint_is_measured() {
+        let knots = vec![0.0, 0.0, 0.5, 1.0, 1.0];
+        let points = [0.0, 1.0, 5.0].map(|x| Point3::new(x, 0.0, 0.0));
+        let curve =
+            crate::primitives::curve::NurbsCurve::new(1, points.to_vec(), vec![1.0; 3], knots);
+        let curve = curve.expect("two straights");
+        let end = 0.5 + 4.0 * f64::EPSILON;
+        let mut f = |t: f64, out: &mut Vals| {
+            *out = [if t <= 0.5 { 2.0 } else { 8.0 }; N];
+            Ok(())
+        };
+        for (from, to) in [(0.25, end), (end, 0.25)] {
+            let got = along_spans(&mut f, &curve, from, to, &[1e-13; N]);
+            let (sum, _) = got.unwrap_or_else(|_| panic!("from {from} to {to}"));
+            assert!((sum[0].abs() - 0.5).abs() < 1e-12, "{}", sum[0]);
+        }
+    }
 
     /// The Kronrod rule is exact through degree 22 and the embedded Gauss
     /// rule through degree 13 — a typo in any constant breaks one of these.

@@ -89,6 +89,7 @@ use blend_fixtures::{edges_at_vertex, make_cube, shell_census, vertex_at};
 
 use geometry_engine::operations::diagnostics::{BlendFailure, VertexBlendUnsupportedReason};
 use geometry_engine::operations::fillet::{FilletType, PropagationMode};
+use geometry_engine::operations::mixed_corner::MixedCornerShape;
 use geometry_engine::operations::{fillet_edges, CommonOptions, FilletOptions, OperationError};
 use geometry_engine::primitives::edge::EdgeId;
 use geometry_engine::primitives::face::FaceId;
@@ -203,6 +204,7 @@ fn drive_corner_fillet(
 /// radii integration tests can use the same downstream assertions.
 fn drive_corner_fillet_per_edge(
     radii: [f64; 3],
+    mixed_corner: MixedCornerShape,
 ) -> Result<(BRepModel, SolidId, Vec<FaceId>), OperationError> {
     let mut model = BRepModel::new();
     let solid_id = make_cube(&mut model, BOX_SIZE);
@@ -230,6 +232,7 @@ fn drive_corner_fillet_per_edge(
         fillet_type: FilletType::PerEdgeConstant(per_edge),
         radius: representative,
         propagation: PropagationMode::None,
+        mixed_corner,
         common: CommonOptions {
             validate_result: true,
             ..Default::default()
@@ -541,10 +544,11 @@ mod property {
 /// returns `NoIntersection` and the dispatcher promotes it to
 /// `BlendFailure::VertexBlendUnsupported { reason:
 /// NonManifoldNeighbourhood }`. This test pins that typed wire
-/// shape.
+/// shape for a fillet recorded before the smaller rounds went round the
+/// largest one ([`mixed_radii_box_corner_is_made`]): it stays refused.
 #[test]
 fn mixed_radii_box_corner_rejects_with_typed_non_manifold() {
-    let err = drive_corner_fillet_per_edge([1.0, 1.5, 2.0]).expect_err(
+    let err = drive_corner_fillet_per_edge([1.0, 1.5, 2.0], MixedCornerShape::Refuse).expect_err(
         "mixed-radii box-corner caps cannot pairwise intersect; \
          dispatcher must reject",
     );
@@ -566,6 +570,17 @@ fn mixed_radii_box_corner_rejects_with_typed_non_manifold() {
         },
         other => panic!("expected OperationError::BlendFailed; got {:?}", other),
     }
+}
+
+/// Asked for today the same corner is made, and is sound; what it takes is measured in
+/// `three_radii_corner`.
+#[test]
+fn mixed_radii_box_corner_is_made() {
+    let (mut model, solid, made) =
+        drive_corner_fillet_per_edge([1.0, 1.5, 2.0], MixedCornerShape::default())
+            .expect("three radii at a box corner");
+    assert!(made.len() >= 3);
+    assert!(model.certify_solid(solid).is_sound());
 }
 
 #[test]

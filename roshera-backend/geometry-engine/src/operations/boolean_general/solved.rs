@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use super::carrier::Carrier;
 use super::curve::fit_points;
-use super::guide::{both, prove, rounding, size, step_across, Pair, Span, Station};
+use super::guide::{both, join, prove, rounding, size, step_across, Pair, Span, Station};
 use super::recognise::kernel_surface;
 use super::surface::AnalyticSurface;
 use super::swept::{exact_point_polyline, similarity_scale};
@@ -107,6 +107,25 @@ impl Guide {
     }
 }
 
+/// The range of `one` and then `next`, which may be whole `period` on from where the first
+/// ends, and whether it is all of one; `None` where the second does not begin there.
+pub(crate) fn ranges_joined(
+    one: (f64, f64),
+    next: (f64, f64),
+    period: Option<f64>,
+) -> Option<((f64, f64), bool)> {
+    let gap = one.1 - next.0;
+    let on = period.map_or(0.0, |p| (gap / p).round() * p);
+    let near = 1e-9 * (1.0 + period.unwrap_or(0.0));
+    if (gap - on).abs() > near {
+        return None;
+    }
+    let end = next.1 + on;
+    let closed = period.is_some_and(|p| (end - one.0 - p).abs() <= near);
+    let too_long = period.is_some_and(|p| end - one.0 > p + near);
+    (!too_long).then_some(((one.0, end), closed))
+}
+
 /// A branch of two surfaces' intersection, solved for at every evaluation.
 #[derive(Clone, Debug)]
 pub struct SolvedBranch {
@@ -186,7 +205,7 @@ impl SolvedBranch {
             stations.push(Station::at(&pair, p, uv, Some(along))?);
         }
         let joined = stations.windows(2).map(|w| match w {
-            [p, q] => prove(&pair, p, q),
+            [p, q] => join(&pair, p, q),
             _ => None,
         });
         let mut spans = joined.collect::<Option<Vec<Span>>>()?;
@@ -278,6 +297,32 @@ impl SolvedBranch {
     /// about its own range.
     pub(crate) fn edge_part(&self, range: (f64, f64)) -> Option<SolvedBranch> {
         (!self.reversed).then(|| self.part(range))
+    }
+
+    /// This piece and `next`, which begins where it ends, as one piece of the branch both
+    /// are of; `None` where they are not, or one is read backwards.
+    pub(crate) fn joined(&self, next: &SolvedBranch) -> Option<SolvedBranch> {
+        if self.reversed || next.reversed || !Arc::ptr_eq(&self.guide, &next.guide) {
+            return None;
+        }
+        let period = self.guide.closed.then(|| self.guide.period());
+        let (range, closed) = ranges_joined(self.range, next.range, period)?;
+        Some(SolvedBranch {
+            closed,
+            ..self.part(range)
+        })
+    }
+
+    /// All of the branch as an open curve, read by the parameter it is read
+    /// by now; of a ring, the one turn that `middle` is the middle of. `None`
+    /// for a branch read backwards.
+    pub(crate) fn about(&self, middle: f64) -> Option<SolvedBranch> {
+        let end = self.guide.period();
+        self.edge_part(if self.guide.closed {
+            (middle - 0.5 * end, middle + 0.5 * end)
+        } else {
+            (0.0, end)
+        })
     }
 
     fn part(&self, range: (f64, f64)) -> SolvedBranch {

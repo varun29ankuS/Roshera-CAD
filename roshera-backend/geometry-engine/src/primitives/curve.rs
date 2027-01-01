@@ -1390,6 +1390,12 @@ impl NurbsCurve {
         .map_err(|e| MathError::InvalidParameter(e.to_string()))
     }
 
+    /// The same curve over the same parameters with its knot vector clamped
+    /// ([`crate::math::nurbs::NurbsCurve::clamped`]).
+    pub fn clamped(&self) -> MathResult<Self> {
+        Self::from_math_curve(self.to_math_curve()?.clamped()?)
+    }
+
     /// Wrap a `math::nurbs::NurbsCurve` result back into `primitives::NurbsCurve`.
     ///
     /// The resulting curve's `range` spans `[knots[degree], knots[n]]`, the
@@ -1460,8 +1466,13 @@ impl Curve for NurbsCurve {
 
     fn is_closed(&self) -> bool {
         let tol = Tolerance::from_distance(1e-10);
-        match (self.control_points.first(), self.control_points.last()) {
-            (Some(first), Some(last)) => first.distance_squared(last) < tol.distance_squared(),
+        // Its own ends, which its end control points are not where its knots
+        // run past its domain.
+        match (
+            self.point_at(self.range.start),
+            self.point_at(self.range.end),
+        ) {
+            (Ok(first), Ok(last)) => first.distance_squared(&last) < tol.distance_squared(),
             _ => false,
         }
     }

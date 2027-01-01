@@ -8,7 +8,7 @@ use super::orientation::orient_face_for_outward;
 use super::{CommonOptions, OperationError, OperationResult};
 use crate::math::{Matrix4, Point3, Vector3};
 use crate::primitives::{
-    curve::ParameterRange,
+    curve::{over_unit, ParameterRange},
     edge::{Edge, EdgeId, EdgeOrientation},
     face::{Face, FaceId, FaceOrientation},
     r#loop::Loop,
@@ -1337,7 +1337,7 @@ fn create_revolution(
             let curve = model.curves.get(curve_id).ok_or_else(|| {
                 OperationError::InvalidGeometry("revolve: profile curve not found".to_string())
             })?;
-            let new_cid = model.curves.add(curve.clone_box());
+            let new_cid = model.curves.add(over_unit(curve.clone_box()));
             let edge = Edge::new_auto_range(
                 0,
                 vid_at(sp, 0),
@@ -1354,7 +1354,7 @@ fn create_revolution(
                 OperationError::InvalidGeometry("revolve: profile curve not found".to_string())
             })?;
             let rotated = curve.transform(&xf);
-            let new_cid = model.curves.add(rotated);
+            let new_cid = model.curves.add(over_unit(rotated));
             let edge = Edge::new_auto_range(
                 0,
                 vid_at(sp, s),
@@ -2269,7 +2269,8 @@ fn build_analytic_bands(
                 lp.add_edge(ring_edge[&rim_v], ring_sense(rim_v == s, orient));
                 model.loops.add(lp)
             } else {
-                let seam_cid = model.curves.add(seam_curve);
+                // The seam runs from 0 to 1, as the surface's own profile does.
+                let seam_cid = model.curves.add(over_unit(seam_curve));
                 let seam_eid = model.edges.add(Edge::new(
                     0,
                     ring_seamv[&s],

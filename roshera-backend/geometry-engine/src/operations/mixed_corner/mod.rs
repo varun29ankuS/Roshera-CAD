@@ -13,21 +13,41 @@
 //! and, where the ball comes to rest on three supports, a piece of the ball
 //! itself. Every new join is tangent.
 //!
+//! Where every edge at a vertex is of one kind and has one radius, the ball only
+//! comes to rest: see [`balls`].
+//!
 //! `fillet.rs` asks for a [`CornerPlan`] of each such vertex before touching the
 //! model, trims the ordinary fillets to it, and calls [`CornerPlan::build`] once
 //! they are in. A corner outside what is proved is refused with the reason.
 
+mod balls;
+mod bent;
 mod close;
+mod crossed;
+mod cut_end;
+pub(super) mod joint;
+mod narrower;
+mod order;
 mod pair;
 mod patch;
 mod rig;
+mod rims;
 mod roll;
+mod stepped;
+mod swallowed;
+mod too_big;
 
+pub(super) use joint::leaving;
+pub(super) use narrower::too_narrow;
+pub(super) use order::{uprights, Upright};
 pub(crate) use pair::Blend;
-pub(super) use patch::{ArcBasis, Trig};
+pub(super) use patch::{pipe, ArcBasis, Trig};
+pub(crate) use too_big::Swallowed;
 
 use super::blend_graph::{BlendGraph, BlendVertexKind};
 use super::diagnostics::{BlendFailure, VertexBlendUnsupportedReason};
+use super::edge_classification::find_adjacent_faces;
+use super::feasibility::validate_radius_against_curvature;
 use super::fillet_clearance::hole_under;
 use super::spine_solver::NEAR_FLUSH;
 use super::OperationError;
@@ -35,6 +55,7 @@ use crate::math::{Point3, Vector3};
 use crate::primitives::edge::EdgeId;
 use crate::primitives::face::FaceId;
 use crate::primitives::solid::SolidId;
+use crate::primitives::surface::Cone;
 use crate::primitives::topology_builder::BRepModel;
 use crate::primitives::vertex::VertexId;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -84,6 +105,44 @@ impl Unmade {
     fn new(why: impl Into<String>) -> Self {
         Self(why.into())
     }
+
+    pub(crate) fn reason(self) -> String {
+        self.0
+    }
+}
+
+/// What the corners at the ends of an edge take of it.
+#[derive(Debug, Clone, Copy, Default)]
+struct Take {
+    need: f64,
+    /// The size asked for, and how much more one larger by one would take.
+    size: f64,
+    slope: f64,
+}
+
+impl Take {
+    fn and(self, other: Self) -> Self {
+        Self {
+            need: self.need + other.need,
+            size: self.size.max(other.size),
+            slope: self.slope + other.slope,
+        }
+    }
+
+    /// Said of an edge `len` long that has less than it takes.
+    fn no_room(self, edge: EdgeId, len: f64) -> String {
+        let Self { need, size, slope } = self;
+        let over = if slope > 0.0 {
+            (need - len) / slope
+        } else {
+            size
+        };
+        let fits = (size - over).max(0.0);
+        format!(
+            "the blends at the ends of edge {edge} need {need:.4} of it and it is {len:.4} long: \
+             the largest size that fits is just under {fits:.4}"
+        )
+    }
 }
 
 /// A corner that can be made, worked out before the model is touched.
@@ -103,7 +162,7 @@ pub(crate) struct CornerPlan {
 
 impl CornerPlan {
     /// How far from the vertex the ordinary fillet of each edge stops.
-    pub(crate) fn setbacks(&self) -> impl Iterator<Item = (EdgeId, f64)> + '_ {
+    fn setbacks(&self) -> impl Iterator<Item = (EdgeId, f64)> + '_ {
         self.ring.edges.iter().enumerate().map(|(i, &e)| {
             let d = self.ring.dir[i];
             (e, self.stops[i][0].dot(&d).max(self.stops[i][1].dot(&d)))
@@ -179,28 +238,37 @@ impl CornerPlan {
 
 /// Every corner of the selection where convex and concave edges meet, or where
 /// two blended edges meet a sharp one: how it will be made, or why it cannot be.
+/// And every joint, where two run on into one another, and every round corner
+/// the ball is too big to follow.
 #[derive(Default)]
 pub(crate) struct Corners {
     pub(crate) plans: Vec<CornerPlan>,
+    pub(crate) balls: Vec<balls::BallCorner>,
     pub(crate) pairs: Vec<pair::PairPlan>,
+    pub(crate) bent: Vec<bent::BentPair>,
+    pub(crate) ends: Vec<crossed::End>,
+    pub(crate) joints: Vec<joint::Joint>,
+    pub(crate) swallowed: Vec<Swallowed>,
     pub(crate) unmade: BTreeMap<VertexId, Unmade>,
     /// Those of the unmade that smaller blends would leave room for.
     crowded: HashSet<VertexId>,
 }
 
 impl Corners {
-    /// `radius_of` gives a selected edge's radius when it is one number; the
+    /// `radius_of` gives a selected edge's radius when it is one number, `radius_at`
+    /// the one it has at one of its ends, when it comes there without a slope; the
     /// corners in `left_open` are the caller's to finish later.
     pub(crate) fn plan(
         model: &BRepModel,
         solid: SolidId,
         edges: &[EdgeId],
         radius_of: &dyn Fn(EdgeId) -> Option<f64>,
+        radius_at: &dyn Fn(EdgeId, VertexId) -> Option<f64>,
         left_open: &[VertexId],
         shape: MixedCornerShape,
     ) -> Self {
         let mut out = Self::default();
-        if shape == MixedCornerShape::Refuse || edges.len() < 2 {
+        if shape == MixedCornerShape::Refuse || edges.is_empty() {
             return out;
         }
         let mut met: BTreeMap<VertexId, HashMap<EdgeId, f64>> = BTreeMap::new();
@@ -218,8 +286,31 @@ impl Corners {
             }
         }
         let round = |e: EdgeId| radius_of(e).map(Blend::Round);
+        // One edge alone has only its ends.
+        if edges.len() > 1 {
+            out.add_swallowed(model, solid, edges, radius_of, left_open);
+        }
+        let open = met.iter().filter(|(v, _)| !left_open.contains(v));
+        let open = open.map(|(&v, chosen)| (v, chosen.keys().copied().collect()));
+        out.add_bent(model, solid, open, &|e, v| {
+            radius_at(e, v).map(Blend::Round)
+        });
+        let held: HashSet<VertexId> = out.vertices().chain(out.unmade.keys().copied()).collect();
+        let ends = met
+            .iter()
+            .filter(|(v, _)| !left_open.contains(v) && !held.contains(v));
+        out.add_joints(
+            model,
+            solid,
+            ends.map(|(&v, chosen)| (v, chosen.keys().copied().collect())),
+            &|e, v| radius_at(e, v).map(Blend::Round),
+        );
         for (vertex, chosen) in met {
-            if chosen.len() < 2 || left_open.contains(&vertex) {
+            if chosen.len() < 2
+                || left_open.contains(&vertex)
+                || held.contains(&vertex)
+                || out.has(vertex)
+            {
                 continue;
             }
             let ring = match rig::read(model, solid, vertex) {
@@ -241,6 +332,11 @@ impl Corners {
             // three of them are a corner only where nothing else meets.
             let both = ring.convex.contains(&true) && ring.convex.contains(&false);
             if kinds.len() < 2 && !(both && chosen.len() > 2) {
+                match balls::BallCorner::of(model, ring, &chosen) {
+                    None => {}
+                    Some(Ok(b)) => out.balls.push(b),
+                    Some(Err(why)) => drop(out.unmade.insert(vertex, why)),
+                }
                 continue;
             }
             let plan = if varies.contains(&vertex) {
@@ -263,8 +359,90 @@ impl Corners {
                 }
             }
         }
-        out.give_up_crowded_pairs(model);
+        out.give_up_crowded_ends(model);
         out
+    }
+
+    /// Plans every round corner of `edges` that a ball of its radius is too big
+    /// to follow.
+    fn add_swallowed(
+        &mut self,
+        model: &BRepModel,
+        solid: SolidId,
+        edges: &[EdgeId],
+        radius_of: &dyn Fn(EdgeId) -> Option<f64>,
+        left_open: &[VertexId],
+    ) {
+        for &e in edges {
+            // How round a cone is changes along it: the corner itself is asked.
+            let cone = || {
+                find_adjacent_faces(model, e).into_iter().any(|f| {
+                    let on = model.faces.get(f).map(|f| f.surface_id);
+                    let on = on.and_then(|s| model.surfaces.get(s));
+                    on.is_some_and(|s| s.as_any().is::<Cone>())
+                })
+            };
+            let too_big = radius_of(e).is_some_and(|r| {
+                !model.edges.get(e).is_some_and(|e| e.is_loop())
+                    && (validate_radius_against_curvature(model, &[e], r).is_err() || cone())
+            });
+            if !too_big {
+                continue;
+            }
+            let plan = Swallowed::of(model, solid, edges, e, radius_of);
+            self.keep_swallowed(model, e, plan, left_open);
+        }
+        let near = model.tolerance.distance();
+        let made = &self.swallowed;
+        let crossed = made.iter().enumerate().find_map(|(i, a)| {
+            let b = made[..i]
+                .iter()
+                .find(|b| !(a.clears(b, near) && b.clears(a, near)))?;
+            Some((a.edge(), b.edge(), a.vertices()[0]))
+        });
+        if let Some((a, b, vertex)) = crossed {
+            let why = format!(
+                "the rounds that run on across edges {a} and {b} would leave nothing of the \
+                 earlier round between them"
+            );
+            self.unmade.insert(vertex, Unmade::new(why));
+        }
+    }
+
+    /// Takes up the plan for the round corner `edge`, if there is one.
+    fn keep_swallowed(
+        &mut self,
+        model: &BRepModel,
+        edge: EdgeId,
+        plan: Option<Result<Swallowed, Unmade>>,
+        left_open: &[VertexId],
+    ) {
+        match plan {
+            None => {}
+            Some(Ok(p)) if p.vertices().iter().any(|v| left_open.contains(v)) => {}
+            Some(Ok(p)) => self.swallowed.push(p),
+            Some(Err(why)) => {
+                if let Some(e) = model.edges.get(edge) {
+                    self.unmade.insert(e.start_vertex, why);
+                }
+            }
+        }
+    }
+
+    /// Whether the ball of one radius goes past `vertex` without a corner that
+    /// anything has to be made of: where two blends run on into one another, or
+    /// end at a round corner it is too big for.
+    pub(crate) fn runs_on(&self, vertex: VertexId) -> bool {
+        let past = |s: &Swallowed| s.vertices().contains(&vertex);
+        self.joints.iter().any(|j| j.vertex() == vertex) || self.swallowed.iter().any(past)
+    }
+
+    /// Whether an ordinary round may end square to its edge at `vertex`: another runs
+    /// on from there, or what is planned there ends it anew.
+    pub(crate) fn ends_square(&self, vertex: VertexId) -> bool {
+        self.runs_on(vertex)
+            || self.bent.iter().any(|b| b.vertex() == vertex)
+            || self.ends.iter().any(|e| e.vertex() == vertex)
     }
 
     /// The corners of `edges`, all bevelled, where two of them meet a sharp one.
@@ -276,22 +454,102 @@ impl Corners {
         left_open: &[VertexId],
     ) -> Self {
         let mut out = Self::default();
-        let mut met: BTreeMap<VertexId, usize> = BTreeMap::new();
-        for e in edges.iter().filter_map(|&e| model.edges.get(e)) {
+        let mut met: BTreeMap<VertexId, Vec<EdgeId>> = BTreeMap::new();
+        for &id in edges {
+            let Some(e) = model.edges.get(id) else {
+                continue;
+            };
             for v in [e.start_vertex, e.end_vertex] {
-                *met.entry(v).or_default() += 1;
+                met.entry(v).or_default().push(id);
             }
         }
-        for (vertex, count) in met {
-            if count != 2 || left_open.contains(&vertex) {
+        for &e in edges {
+            let plan = Swallowed::of_bevel(model, solid, edges, e, blend);
+            out.keep_swallowed(model, e, plan, left_open);
+        }
+        let open = met.iter().filter(|(v, _)| !left_open.contains(v));
+        let open = open.map(|(&v, e)| (v, e.clone()));
+        out.add_bent(model, solid, open, &|e, _| blend(e));
+        let held: HashSet<VertexId> = out.vertices().chain(out.unmade.keys().copied()).collect();
+        let ends = met
+            .iter()
+            .filter(|(v, _)| !left_open.contains(v) && !held.contains(v));
+        out.add_joints(model, solid, ends.map(|(&v, e)| (v, e.clone())), &|e, _| {
+            blend(e)
+        });
+        for (vertex, chosen) in met {
+            if chosen.len() != 2
+                || left_open.contains(&vertex)
+                || held.contains(&vertex)
+                || out.has(vertex)
+            {
                 continue;
             }
             if let Ok(ring) = rig::read(model, solid, vertex) {
                 out.add_pair(model, &ring, blend, &|e| edges.contains(&e));
             }
         }
-        out.give_up_crowded_pairs(model);
+        out.give_up_crowded_ends(model);
         out
+    }
+
+    /// Plans the rounds on rims of a flat face at a sharp upright beside a round
+    /// wall, two that cross or one that ends there, and two at a slight bend, among
+    /// `met`: the vertices of a selection with its edges that end there.
+    fn add_bent(
+        &mut self,
+        model: &BRepModel,
+        solid: SolidId,
+        met: impl Iterator<Item = (VertexId, Vec<EdgeId>)>,
+        blend: &dyn Fn(EdgeId, VertexId) -> Option<Blend>,
+    ) {
+        let held: HashSet<VertexId> = self.vertices().chain(self.unmade.keys().copied()).collect();
+        let found: BTreeMap<VertexId, Vec<EdgeId>> = met
+            .filter(|(v, edges)| edges.len() < 3 && !held.contains(v))
+            .map(|(v, mut edges)| {
+                edges.sort_unstable();
+                (v, edges)
+            })
+            .collect();
+        let around = joint::Around::read(model, solid, &|v| found.contains_key(&v));
+        for (v, edges) in found {
+            let made = match edges[..] {
+                [a, b] => bent::BentPair::of(model, &around, v, [a, b], blend)
+                    .map(|b| b.map(|b| self.bent.push(b))),
+                [e] => crossed::End::of(model, solid, &around, v, e, blend)
+                    .map(|end| end.map(|end| self.ends.push(end))),
+                _ => None,
+            };
+            if let Some(Err(why)) = made {
+                self.unmade.insert(v, why);
+            }
+        }
+    }
+
+    /// Plans every joint among `met`, the vertices of a selection with its edges
+    /// that end there.
+    fn add_joints(
+        &mut self,
+        model: &BRepModel,
+        solid: SolidId,
+        met: impl Iterator<Item = (VertexId, Vec<EdgeId>)>,
+        blend: &dyn Fn(EdgeId, VertexId) -> Option<Blend>,
+    ) {
+        let lined: BTreeMap<VertexId, [EdgeId; 2]> = met
+            .filter_map(|(v, mut edges)| {
+                edges.sort_unstable();
+                Some((v, <[EdgeId; 2]>::try_from(edges).ok()?))
+            })
+            .filter(|&(v, edges)| joint::in_line(model, v, edges))
+            .collect();
+        if lined.is_empty() {
+            return;
+        }
+        let around = joint::Around::read(model, solid, &|v| lined.contains_key(&v));
+        let made = lined
+            .into_iter()
+            .filter_map(|(v, edges)| joint::Joint::of(model, &around, v, edges, blend));
+        self.joints.extend(made);
     }
 
     /// Whether the corner is one of two blended edges and a sharp one, now
@@ -311,16 +569,62 @@ impl Corners {
         true
     }
 
-    fn give_up_crowded_pairs(&mut self, model: &BRepModel) {
-        let crowded: Vec<(VertexId, Unmade)> = self
-            .pairs
+    /// Gives up the pairs, the balls' and the swallowed corners with an edge that those at
+    /// its two ends use up between them.
+    fn give_up_crowded_ends(&mut self, model: &BRepModel) {
+        let full = |edges: &[EdgeId]| edges.iter().find_map(|&e| self.used_up(model, e));
+        let pairs = self.pairs.iter().map(|p| (p.vertex(), full(&p.edges())));
+        let swallowed = self
+            .swallowed
             .iter()
-            .filter_map(|p| Some((p.vertex(), p.crowded(model, &self.pairs)?)))
+            .map(|s| (s.vertices()[0], full(&s.lines())));
+        let balls = self.balls.iter().map(|b| (b.vertex(), full(b.edges())));
+        let bent = self.bent.iter().map(|b| (b.vertex(), full(&b.edges())));
+        let ends = self.ends.iter().map(|e| (e.vertex(), full(&e.edges())));
+        let crowded: Vec<(VertexId, Unmade)> = pairs
+            .chain(swallowed)
+            .chain(balls)
+            .chain(bent)
+            .chain(ends)
+            .filter_map(|(v, why)| Some((v, why?)))
             .collect();
-        self.pairs
-            .retain(|p| !crowded.iter().any(|(v, _)| *v == p.vertex()));
+        let gone = |v: VertexId| crowded.iter().any(|(at, _)| *at == v);
+        self.pairs.retain(|p| !gone(p.vertex()));
+        self.balls.retain(|b| !gone(b.vertex()));
+        self.bent.retain(|b| !gone(b.vertex()));
+        self.ends.retain(|e| !gone(e.vertex()));
+        self.swallowed.retain(|s| !gone(s.vertices()[0]));
         self.crowded.extend(crowded.iter().map(|(v, _)| *v));
         self.unmade.extend(crowded);
+    }
+
+    /// Why `edge` is too short for the pairs, the balls and the swallowed corners at
+    /// its ends.
+    fn used_up(&self, model: &BRepModel, edge: EdgeId) -> Option<Unmade> {
+        let e = model.edges.get(edge)?;
+        let len = e.compute_arc_length(&model.curves, model.tolerance).ok()?;
+        let taken = [e.start_vertex, e.end_vertex].map(|v| {
+            let pair = self.pairs.iter().find(|p| p.vertex() == v);
+            let pair = pair.and_then(|p| p.takes(edge));
+            let swallowed = || self.swallowed.iter().find_map(|s| s.takes(v, edge));
+            let ball = || {
+                let b = self.balls.iter().find(|b| b.vertex() == v)?;
+                b.takes(edge)
+            };
+            let bent = || {
+                let b = self.bent.iter().find(|b| b.vertex() == v)?;
+                b.takes(edge)
+            };
+            let pair = pair.or_else(swallowed).or_else(ball);
+            let end = || {
+                let e = self.ends.iter().find(|e| e.vertex() == v)?;
+                e.takes(edge)
+            };
+            pair.or_else(bent).or_else(end).unwrap_or_default()
+        });
+        let taken = taken[0].and(taken[1]);
+        let full = taken.need >= len - model.tolerance.distance();
+        full.then(|| Unmade::new(taken.no_room(edge, len)))
     }
 
     /// Gives up the corners with an edge that the corners at its two ends, of any
@@ -360,6 +664,9 @@ impl Corners {
 
     /// How much of `edge` the corner planned at `vertex` takes on `face`.
     pub(crate) fn taken(&self, vertex: VertexId, edge: EdgeId, face: FaceId) -> Option<f64> {
+        if let Some(b) = self.balls.iter().find(|b| b.vertex() == vertex) {
+            return b.foot(edge);
+        }
         let p = self.plans.iter().find(|p| p.vertex == vertex)?;
         let i = p.ring.edges.iter().position(|&e| e == edge)?;
         let side = usize::from(p.ring.faces[i] == face);
@@ -368,11 +675,33 @@ impl Corners {
 
     pub(crate) fn vertices(&self) -> impl Iterator<Item = VertexId> + '_ {
         let pairs = self.pairs.iter().map(|p| p.vertex());
-        self.plans.iter().map(|p| p.vertex).chain(pairs)
+        let joints = self.joints.iter().map(|j| j.vertex());
+        let balls = self.balls.iter().map(|b| b.vertex());
+        let bent = self.bent.iter().map(|b| b.vertex());
+        let ends = self.ends.iter().map(|e| e.vertex());
+        let swallowed = self.swallowed.iter().flat_map(|s| s.vertices());
+        self.plans
+            .iter()
+            .map(|p| p.vertex)
+            .chain(pairs)
+            .chain(joints)
+            .chain(balls)
+            .chain(bent)
+            .chain(ends)
+            .chain(swallowed)
     }
 
     pub(crate) fn has(&self, vertex: VertexId) -> bool {
         self.vertices().any(|v| v == vertex)
+    }
+
+    /// Each corner's vertex and how far from it the ordinary fillet of each of its
+    /// edges stops.
+    pub(crate) fn setbacks(&self) -> impl Iterator<Item = (VertexId, EdgeId, f64)> + '_ {
+        let plans = self.plans.iter();
+        let plans = plans.flat_map(|p| p.setbacks().map(|(e, d)| (p.vertex, e, d)));
+        let balls = self.balls.iter();
+        plans.chain(balls.flat_map(|b| b.setbacks().map(|(e, d)| (b.vertex(), e, d))))
     }
 
     /// The refusal naming the first corner that cannot be made.

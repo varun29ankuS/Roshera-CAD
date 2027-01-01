@@ -261,8 +261,11 @@ pub(super) fn poles(dirs: &[Vector3], segments: &[[usize; 2]]) -> Vec<(f64, Vect
 /// How many directions [`poles`] spreads over the sphere.
 const POLES: usize = 96;
 
-/// `face`, on `sphere`, meshed from `rims`, with interior points
-/// about `step` radians apart. `None` where the face records no interior
+/// `face`, on `sphere`, meshed from `rims`, with interior points about `spacing` radians
+/// apart and none of its facets much wider, but for those beside an edge whose own samples
+/// are farther apart; and whether it is so fine: past [`MAX_INTERIOR`] of them they are
+/// farther. The ball's poles are among them: a facet round a pole has its corners all round
+/// in `u`, which only one with a corner there may. `None` where the face records no interior
 /// point, no chart holds it, its outline crosses itself between samples, or
 /// what comes out does not meet its rims.
 pub(crate) fn mesh_from_rims(
@@ -270,8 +273,8 @@ pub(crate) fn mesh_from_rims(
     sphere: &Sphere,
     model: &BRepModel,
     rims: &Rims,
-    step: f64,
-) -> Option<TriangleMesh> {
+    spacing: &dyn Fn(f64) -> f64,
+) -> Option<(TriangleMesh, bool)> {
     let (o, r) = (sphere.center, sphere.radius);
     let inside = model.cap_apex_hint.get(&face.id).map(|p| *p)?;
     let inside = (inside - o).normalize().ok()?;
@@ -291,24 +294,87 @@ pub(crate) fn mesh_from_rims(
             encloses(&outline, &rims.segments, chart.map(&inside)).then_some((chart, outline))
         })?;
     // Interior points, clear of the outline by half their spacing.
-    let count = interior_points(step);
-    let clear2 = 0.25 * step * step;
+    let cap = Cap::around(&dirs, &chart, |d| {
+        encloses(&outline, &rims.segments, chart.map(d))
+    })?;
+    let step = spacing(cap.reach());
+    let count = cap.points(step);
+    let mut fine = count <= MAX_INTERIOR;
+    let mut on_rims = Near::new(0.5 * step);
+    dirs.iter().for_each(|d| on_rims.put(*d));
+    let within = |d: &Vector3| {
+        let q = chart.map(d);
+        (!on_rims.any(d) && encloses(&outline, &rims.segments, q)).then_some(q)
+    };
     let mut points = outline.clone();
     let mut free: Vec<Vector3> = Vec::new();
-    for d in spread(count.min(MAX_INTERIOR)) {
-        if dirs.iter().any(|q| (*q - d).magnitude_squared() < clear2) {
-            continue;
-        }
+    const ON_IT: f64 = 1e-3;
+    for d in [sphere.north_dir, -sphere.north_dir] {
+        // However near the outline: only on it is the one a corner already.
+        let on_it = dirs.iter().any(|q| (*q - d).magnitude() < ON_IT * step);
         let q = chart.map(&d);
-        if encloses(&outline, &rims.segments, q) {
+        if !on_it && encloses(&outline, &rims.segments, q) {
             points.push(q);
             free.push(d);
         }
     }
-    let (triangles, split) =
-        super::curved_cdt::triangulate_segments(&points, &rims.segments).ok()?;
-    if !split.is_empty() {
-        return None;
+    let mut inner = Near::new(0.5 * step);
+    free.iter().for_each(|d| inner.put(*d));
+    let poles = free.len();
+    for d in cap.spread(count.min(MAX_INTERIOR)) {
+        if free[..poles]
+            .iter()
+            .any(|q| (*q - d).magnitude() < 0.5 * step)
+        {
+            continue;
+        }
+        if let Some(q) = within(&d) {
+            points.push(q);
+            free.push(d);
+            inner.put(d);
+        }
+    }
+    // Where the points leave a gap, by the outline or a pole, a facet is wider than the
+    // rest: it is parted at the middle of the circle round it.
+    const ROUNDS: usize = 8;
+    let widest = 0.75 * step;
+    let mut triangles;
+    let mut round = 0;
+    loop {
+        let split;
+        (triangles, split) =
+            super::curved_cdt::triangulate_segments(&points, &rims.segments).ok()?;
+        if !split.is_empty() {
+            return None;
+        }
+        if !fine || round == ROUNDS {
+            break;
+        }
+        round += 1;
+        let at = |i: usize| match i.checked_sub(dirs.len()) {
+            None => dirs[i],
+            Some(i) => free[i],
+        };
+        let mut new: Vec<(Vector3, (f64, f64))> = Vec::new();
+        for t in &triangles {
+            let Some(d) = middle_of(t.map(at), widest) else {
+                continue;
+            };
+            // Another point is so near only where the outline runs between the two.
+            if inner.any(&d) {
+                continue;
+            }
+            if let Some(q) = within(&d) {
+                inner.put(d);
+                new.push((d, q));
+            }
+        }
+        if new.is_empty() {
+            break;
+        }
+        free.extend(new.iter().map(|m| m.0));
+        points.extend(new.iter().map(|m| m.1));
+        fine = free.len() <= MAX_INTERIOR;
     }
     let out = face.orientation.sign();
     let mut mesh = TriangleMesh::new();
@@ -342,22 +408,113 @@ pub(crate) fn mesh_from_rims(
             mesh.add_triangle(a, c, b);
         }
     }
-    meets_its_rims(&mesh, rims).then_some(mesh)
+    meets_its_rims(&mesh, rims).then_some((mesh, fine))
 }
 
-/// How many points `step` radians apart cover a whole sphere.
-fn interior_points(step: f64) -> usize {
-    ((4.0 * std::f64::consts::PI) / (step * step * 0.75_f64.sqrt())).ceil() as usize
+/// Directions, by which cube as wide as `reach` each is in: those nearer than that to
+/// another are in its cube or one beside it.
+struct Near {
+    reach: f64,
+    cubes: HashMap<[i64; 3], Vec<Vector3>>,
 }
 
-/// Whether [`mesh_from_rims`] can put its points `step` radians apart: past
-/// [`MAX_INTERIOR`] of them its mesh is coarser than that.
-pub(crate) fn as_fine_as(step: f64) -> bool {
-    interior_points(step) <= MAX_INTERIOR
+impl Near {
+    fn new(reach: f64) -> Self {
+        let cubes = HashMap::new();
+        Near { reach, cubes }
+    }
+
+    fn cube(&self, d: &Vector3) -> [i64; 3] {
+        [d.x, d.y, d.z].map(|x| (x / self.reach).floor() as i64)
+    }
+
+    fn put(&mut self, d: Vector3) {
+        self.cubes.entry(self.cube(&d)).or_default().push(d);
+    }
+
+    /// Whether one of them is nearer to `d`.
+    fn any(&self, d: &Vector3) -> bool {
+        let [x, y, z] = self.cube(d);
+        let beside = || -1..=1;
+        beside()
+            .flat_map(|i| beside().flat_map(move |j| beside().map(move |k| [x + i, y + j, z + k])))
+            .filter_map(|cube| self.cubes.get(&cube))
+            .flatten()
+            .any(|q| (*q - *d).magnitude_squared() < self.reach * self.reach)
+    }
+}
+
+/// The direction the middle of the circle through three is in, where that circle is wider
+/// than `widest` on the unit sphere.
+fn middle_of([a, b, c]: [Vector3; 3], widest: f64) -> Option<Vector3> {
+    let up = (b - a).cross(&(c - a)).normalize().ok()?;
+    let up = if up.dot(&(a + b + c)) < 0.0 { -up } else { up };
+    ((a - up).magnitude() > widest).then_some(up)
+}
+
+/// The part of the unit sphere within an angle of a direction.
+struct Cap {
+    frame: Projection,
+    /// How far its rim is below its top: 2 for the whole sphere.
+    deep: f64,
+}
+
+impl Cap {
+    /// One that holds the face the outline `dirs` bounds, which `chart` maps and which
+    /// `holds` tells the points of. The outline is all within the cap, so the rest of the
+    /// sphere is all face or all not; the direction opposite its middle says which.
+    fn around(
+        dirs: &[Vector3],
+        chart: &Projection,
+        holds: impl Fn(&Vector3) -> bool,
+    ) -> Option<Cap> {
+        // The chart's own pole is off the face, and has no place on the chart.
+        const AT_POLE: f64 = 1e-12;
+        let middle = dirs.iter().fold(Vector3::ZERO, |s, d| s + *d).normalize();
+        let tries = [middle.ok(), Some(-chart.pole)];
+        let clear = |d: &Vector3| 1.0 + d.dot(&chart.pole) < AT_POLE || !holds(&-*d);
+        let deep = |d: &Vector3| {
+            let far = dirs.iter().map(|q| (*q - *d).magnitude_squared());
+            0.5 * far.fold(0.0, f64::max)
+        };
+        let (deep, top) = tries
+            .into_iter()
+            .flatten()
+            .filter(clear)
+            .map(|d| (deep(&d), d))
+            .min_by(|a, b| a.0.total_cmp(&b.0))?;
+        Some(Cap {
+            frame: Projection::from(top)?,
+            deep: deep.min(2.0),
+        })
+    }
+
+    /// The angle from one side of it to the other.
+    fn reach(&self) -> f64 {
+        2.0 * (1.0 - self.deep).clamp(-1.0, 1.0).acos()
+    }
+
+    /// How many points `step` radians apart cover it.
+    fn points(&self, step: f64) -> usize {
+        let area = std::f64::consts::TAU * self.deep;
+        (area / (step * step * 0.75_f64.sqrt())).ceil() as usize
+    }
+
+    /// `n` directions spread evenly over it.
+    fn spread(&self, n: usize) -> impl Iterator<Item = Vector3> + '_ {
+        let golden = std::f64::consts::PI * (3.0 - 5.0_f64.sqrt());
+        (0..n).map(move |i| {
+            let down = self.deep * (i as f64 + 0.5) / n as f64;
+            let rho = (down * (2.0 - down)).max(0.0).sqrt();
+            let (s, c) = (golden * i as f64).sin_cos();
+            let Projection { pole, e1, e2 } = self.frame;
+            pole * (1.0 - down) + e1 * (rho * c) + e2 * (rho * s)
+        })
+    }
 }
 
 /// The most interior points a face is given.
-const MAX_INTERIOR: usize = 20_000;
+const MAX_INTERIOR: usize = 60_000;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)] // Reason: test assertions
@@ -422,7 +579,9 @@ mod tests {
         let cache = EdgeSampleCache::new(&params);
         let sphere = Sphere::new(Point3::ORIGIN, 5.0).unwrap();
         let rims = rims(face, &m, &cache).unwrap();
-        let mesh = mesh_from_rims(face, &sphere, &m, &rims, 0.06).unwrap();
+        let mesh = mesh_from_rims(face, &sphere, &m, &rims, &|_| 0.06)
+            .unwrap()
+            .0;
         assert!(meets_its_rims(&mesh, &rims));
         for t in &mesh.triangles {
             let [a, b, c] = t.map(|i| mesh.vertices[i as usize].position);
@@ -445,6 +604,76 @@ mod tests {
         assert!((area(&mesh) - want).abs() < 2e-3 * want);
     }
 
+    #[test]
+    fn what_is_near_is_found_by_its_cube() {
+        let cap = Cap {
+            frame: Projection::from(Vector3::Z).unwrap(),
+            deep: 2.0,
+        };
+        let all: Vec<Vector3> = cap.spread(700).collect();
+        for reach in [0.02, 0.11, 0.7] {
+            let mut near = Near::new(reach);
+            all.iter().step_by(2).for_each(|d| near.put(*d));
+            for d in all.iter().skip(1).step_by(2) {
+                let mut others = all.iter().step_by(2);
+                let found = others.any(|q| (*q - *d).magnitude() < reach);
+                assert_eq!(near.any(d), found, "{reach} {d:?}");
+            }
+        }
+    }
+
+    /// A small face of a large ball is meshed as finely as asked: the points are put on
+    /// the face, not all over its ball.
+    #[test]
+    fn a_shallow_crown_is_meshed_as_finely_as_asked() {
+        const R: f64 = 800.0;
+        let mut m = BRepModel::new();
+        let solid = |g| match g {
+            GeometryId::Solid(id) => id,
+            other => panic!("{other:?}"),
+        };
+        let ball = solid(
+            TopologyBuilder::new(&mut m)
+                .create_sphere_3d(Point3::ORIGIN, R)
+                .unwrap(),
+        );
+        let rod = |m: &mut BRepModel, x: f64, r: f64| {
+            let from = Point3::new(x, 0.0, 700.0);
+            let made = TopologyBuilder::new(m).create_cylinder_3d(from, Vector3::Z, r, 200.0);
+            solid(made.unwrap())
+        };
+        let (wide, thin) = (rod(&mut m, 0.0, 100.0), rod(&mut m, 40.0, 10.0));
+        let crown = probe_write::unchecked(&mut m, ball, wide, BooleanOp::Intersection).unwrap();
+        let s = probe_write::unchecked(&mut m, crown, thin, BooleanOp::Difference).unwrap();
+        let shell = m.solids.get(s).unwrap().outer_shell;
+        let faces = m.shells.get(shell).unwrap().faces.clone();
+        let on_ball = |f: &u32| {
+            let s = m.faces.get(*f).unwrap().surface_id;
+            m.surfaces.get(s).unwrap().type_name() == "Sphere"
+        };
+        let id = faces.into_iter().find(on_ball).unwrap();
+        let face = m.faces.get(id).unwrap();
+        let cache = EdgeSampleCache::new(&TessellationParams::default());
+        let sphere = Sphere::new(Point3::ORIGIN, R).unwrap();
+        let rims = rims(face, &m, &cache).unwrap();
+        const STEP: f64 = 0.005;
+        let (mesh, fine) = mesh_from_rims(face, &sphere, &m, &rims, &|_| STEP).unwrap();
+        assert!(fine);
+        // No facet is wider than one and a half of `STEP`, wherever it is.
+        let own = rims.points.len() as u32;
+        let mut off = 0.0_f64;
+        for t in &mesh.triangles {
+            if t.iter().any(|&i| i < own) {
+                continue;
+            }
+            let [a, b, c] = t.map(|i| mesh.vertices[i as usize].position);
+            let up = (b - a).cross(&(c - a)).normalize().unwrap();
+            off = off.max(R - (a - Point3::ORIGIN).dot(&up).abs());
+        }
+        let chord = R * (1.0 - (0.75 * STEP).cos());
+        assert!(off < chord * (1.0 + 1e-3), "{off} for {chord}");
+    }
+
     /// What the check is for: a triangle missing, one doubled, one turned
     /// over, and a mesh that stops short of its edges all fail it.
     #[test]
@@ -455,7 +684,9 @@ mod tests {
         let cache = EdgeSampleCache::new(&params);
         let sphere = Sphere::new(Point3::ORIGIN, 5.0).unwrap();
         let rims = rims(face, &m, &cache).unwrap();
-        let good = mesh_from_rims(face, &sphere, &m, &rims, 0.06).unwrap();
+        let good = mesh_from_rims(face, &sphere, &m, &rims, &|_| 0.06)
+            .unwrap()
+            .0;
         let mut missing = good.clone();
         missing.triangles.remove(good.triangles.len() / 2);
         let mut doubled = good.clone();
@@ -486,17 +717,20 @@ mod tests {
         let cache = EdgeSampleCache::new(&params);
         let sphere = Sphere::new(Point3::ORIGIN, 5.0).unwrap();
         let rims = rims(face, &m, &cache).unwrap();
-        let good = mesh_from_rims(face, &sphere, &m, &rims, 0.06).unwrap();
+        let good = mesh_from_rims(face, &sphere, &m, &rims, &|_| 0.06)
+            .unwrap()
+            .0;
         assert!(faces_its_way(&good, face, &sphere));
         let mut turned = good.clone();
         for t in &mut turned.triangles {
             t.swap(0, 1);
         }
         let mut folded = good.clone();
-        let (from, to) = (rims.points.len(), rims.points.len() + 1);
-        let over = folded.vertices[to].position;
-        let turn = crate::math::Matrix4::rotation_axis(Point3::ORIGIN, Vector3::X, 0.3).unwrap();
-        folded.vertices[from].position = turn.transform_point(&over);
+        let from = rims.points.len();
+        let own = folded.vertices[from].position;
+        let across = own.perpendicular();
+        let turn = crate::math::Matrix4::rotation_axis(Point3::ORIGIN, across, 0.3).unwrap();
+        folded.vertices[from].position = turn.transform_point(&own);
         for (what, mesh) in [("turned", turned), ("folded", folded)] {
             assert!(meets_its_rims(&mesh, &rims), "{what}: ends on its edges");
             assert!(!faces_its_way(&mesh, face, &sphere), "{what}");

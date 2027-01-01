@@ -699,6 +699,21 @@ fn modelling_routes(b: &Bench) -> Vec<(String, Value)> {
             json!({ "sections": [ring(0.0), ring(10.0)] }),
         ),
         r(
+            "/api/geometry/height_field",
+            json!({ "size": [8, 6], "heights": [[2, 3], [4, 3]] }),
+        ),
+        r(
+            "/api/geometry/scaled_loft",
+            json!({ "outer": [[0, 0], [4, 0], [0, 4]], "height": 3, "scale": 0.5 }),
+        ),
+        r(
+            "/api/geometry/path_sweep",
+            json!({
+                "outer": [{ "kind": "circle", "center": [0, 0], "radius": 1 }],
+                "path": { "control_points": [[0, 0, 0], [0, 0, 5], [3, 0, 9], [8, 0, 9]] },
+            }),
+        ),
+        r(
             "/api/geometry/extrude",
             json!({ "profile": [[0, 0, 0], [4, 0, 0], [0, 4, 0]], "distance": 3 }),
         ),
@@ -840,6 +855,9 @@ fn direct_mutations(file: &str, source: &str) -> Vec<String> {
         "extrude_",
         "revolve_",
         "nurbs_loft(",
+        "height_field_solid(",
+        "scaled_loft(",
+        "path_sweep(",
         "kernel_boolean(",
         "kernel_fillet(",
         "kernel_chamfer(",

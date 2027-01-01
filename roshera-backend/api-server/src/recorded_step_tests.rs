@@ -250,6 +250,45 @@ async fn every_modelling_route_answers_the_step_it_recorded() {
     let (s, b) = dispatch(
         &state,
         post(
+            "/api/geometry/height_field",
+            json!({"origin": [120.0, 0.0, 0.0], "size": [8.0, 6.0], "heights": [[2.0, 3.0], [4.0, 3.0]]}),
+        ),
+    )
+    .await;
+    last = assert_step_of_this_request(&state, "height_field", s, &b, last)
+        .await
+        .0;
+
+    let (s, b) = dispatch(
+        &state,
+        post(
+            "/api/geometry/scaled_loft",
+            json!({"origin": [140.0, 0.0, 0.0], "outer": [[0.0, 0.0], [4.0, 0.0], [0.0, 4.0]], "height": 3.0, "scale": 0.5}),
+        ),
+    )
+    .await;
+    last = assert_step_of_this_request(&state, "scaled_loft", s, &b, last)
+        .await
+        .0;
+
+    let (s, b) = dispatch(
+        &state,
+        post(
+            "/api/geometry/path_sweep",
+            json!({
+                "outer": [{"kind": "circle", "center": [0.0, 0.0], "radius": 1.0}],
+                "path": {"control_points": [[160.0, 0.0, 0.0], [160.0, 0.0, 5.0], [163.0, 0.0, 9.0], [168.0, 0.0, 9.0]]},
+            }),
+        ),
+    )
+    .await;
+    last = assert_step_of_this_request(&state, "path_sweep", s, &b, last)
+        .await
+        .0;
+
+    let (s, b) = dispatch(
+        &state,
+        post(
             "/api/geometry/boolean",
             json!({"operation": "difference", "object_a": box_a_uuid, "object_b": cyl_uuid}),
         ),

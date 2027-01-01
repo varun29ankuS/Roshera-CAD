@@ -542,6 +542,7 @@ pub(crate) fn finalize_mixed_kind_cap_face(
 
         face_ids.push(face_id);
     }
+    super::edge_blend_topology::file_in_shells(model, solid_id, &face_ids)?;
 
     // Step 7 — drop the original sharp corner vertex if unreferenced.
     // Mirrors the defensive guard in `apply_planar_chamfer_cap` and
@@ -1186,6 +1187,7 @@ pub(crate) fn filter_pending_corner_errors(
             let (message, location) = match err {
                 ValidationError::TopologyError { message, location }
                 | ValidationError::GeometryError { message, location }
+                | ValidationError::EdgeShort { message, location }
                 | ValidationError::OrientationError { message, location }
                 | ValidationError::ConnectivityError { message, location } => {
                     (message.as_str(), location)

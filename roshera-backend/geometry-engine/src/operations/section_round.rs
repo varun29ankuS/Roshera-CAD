@@ -17,8 +17,7 @@
 
 use super::blend_graph::{BlendGraph, BlendRadius};
 use super::fillet::{
-    compute_face_angle, get_adjacent_faces, propagate_edge_selection, FilletOptions, FilletType,
-    PropagationMode,
+    compute_face_angle, get_adjacent_faces, run_of, FilletOptions, FilletType, PropagationMode,
 };
 use super::slanted_end::{end_face, no_room};
 use super::spine_solver::{effective_plane, solve_spine_for_edge_with_schedule, SpineOptions};
@@ -180,7 +179,7 @@ fn through(control: &[Control], at: impl Fn([f64; 2]) -> Point3) -> OperationRes
 }
 
 /// The product of two polynomials given by their Bernstein coefficients.
-fn product(a: &[f64], b: &[f64]) -> Vec<f64> {
+pub(super) fn product(a: &[f64], b: &[f64]) -> Vec<f64> {
     let choose = |n: usize, k: usize| (0..k).fold(1.0, |c, i| c * (n - i) as f64 / (i + 1) as f64);
     let (m, n) = (a.len() - 1, b.len() - 1);
     (0..=m + n)
@@ -262,7 +261,7 @@ fn area_share(w: f64) -> f64 {
 }
 
 /// The `w` under 1 at which `value`, which falls as `w` rises, is `target`.
-fn weight_where(value: impl Fn(f64) -> f64, target: f64) -> f64 {
+pub(super) fn weight_where(value: impl Fn(f64) -> f64, target: f64) -> f64 {
     let (mut lo, mut hi) = (-1.0_f64, 1.0 - 1e-9);
     while value(lo) < target && lo > -1e12 {
         hi = lo;
@@ -365,7 +364,7 @@ pub(super) fn measure_reach(
     let mut radii = HashMap::new();
     let mut without = Vec::new();
     let mut found = Vec::new();
-    for e in propagate_edge_selection(model, edges.clone(), options.propagation)? {
+    for e in run_of(model, edges.clone(), options)? {
         let radius = match get_adjacent_faces(model, solid, e) {
             Ok((a, b)) => radius_of_reach(model, e, [a, b], reach, tol),
             // An edge propagation came across that is not on this solid.

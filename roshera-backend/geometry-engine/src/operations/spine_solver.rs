@@ -37,7 +37,7 @@
 
 use crate::math::frame::{parallel_transport_frames, FrameAtStation};
 use crate::math::{Point3, Tolerance, Vector3};
-use crate::operations::blend_graph::{BlendGraph, BlendRadius};
+use crate::operations::blend_graph::{eased, BlendGraph, BlendRadius};
 use crate::operations::diagnostics::BlendFailure;
 use crate::operations::edge_classification::{find_adjacent_faces, geometry_signed_edge_tangent};
 use crate::operations::fillet::get_face_oriented_normal;
@@ -46,6 +46,7 @@ use crate::operations::{OperationError, OperationResult};
 use crate::primitives::curve::{Arc, Curve, Line, NurbsCurve};
 use crate::primitives::edge::{Edge, EdgeId};
 use crate::primitives::face::FaceId;
+use crate::primitives::fillet_surfaces::straight_round;
 use crate::primitives::surface::{Cylinder, Plane, RuledSurface, Sphere, Surface, SurfaceType};
 use crate::primitives::topology_builder::BRepModel;
 
@@ -65,9 +66,9 @@ pub enum SolverKind {
     AnalyticPlaneCylinder,
     /// Plane + sphere — circular arc spine in offset plane. F3-β.
     AnalyticPlaneSphere,
-    /// Two coaxial cylinders — straight-line spine parallel to the
-    /// shared axis. F3-β.
-    AnalyticCylCylCoaxial,
+    /// Two walls straight along a straight edge, one of them round —
+    /// straight-line spine parallel to the edge, exact closed form.
+    AnalyticParallelWalls,
     /// General case: arc-length-marched predictor + alternate-
     /// projection corrector. Wired in F3-γ.
     Marched {
@@ -257,6 +258,7 @@ impl Default for SpineOptions {
 /// * `Variable(samples)` — piecewise-linear interpolation between
 ///   adjacent `(t_i, r_i)` pairs; `t` outside the sample range
 ///   clamps to the first/last sample's radius.
+/// * `Eased { start, end }` — as [`eased`] goes.
 ///
 /// F3-ε.1: this is the single shared per-station radius resolver
 /// used by every analytic arm and by the marching corrector. The
@@ -273,6 +275,7 @@ fn sample_radius(schedule: &BlendRadius, t: f64) -> f64 {
             start + (end - start) * t_c
         }
         BlendRadius::Variable(samples) => interp_variable(samples, t),
+        BlendRadius::Eased { start, end } => eased(*start, *end, t),
     }
 }
 
@@ -320,7 +323,7 @@ fn interp_variable(samples: &[(f64, f64)], t: f64) -> f64 {
 fn schedule_constant_value(schedule: &BlendRadius) -> Option<f64> {
     match schedule {
         BlendRadius::Constant(r) => Some(*r),
-        BlendRadius::Linear { start, end } => {
+        BlendRadius::Linear { start, end } | BlendRadius::Eased { start, end } => {
             if (start - end).abs() < f64::EPSILON {
                 Some(*start)
             } else {
@@ -556,9 +559,9 @@ pub fn solve_spine_for_edge(
 /// its closed-form arc construction only for schedules that
 /// reduce to a single constant value; non-constant schedules
 /// there return `Ok(None)` from the analytic arm so the
-/// dispatcher routes them through the marching solver. The
-/// `AnalyticCylCylCoaxial` variant is reserved for a future slice
-/// and is not produced by any current dispatch path.
+/// dispatcher routes them through the marching solver, which hands a
+/// straight edge between walls straight along it to
+/// [`super::parallel_walls`] first.
 pub fn solve_spine_for_edge_with_schedule(
     model: &BRepModel,
     edge_id: EdgeId,
@@ -637,31 +640,25 @@ pub fn solve_spine_for_edge_with_schedule(
                 let plane = effective_plane_a.as_ref().ok_or_else(|| {
                     OperationError::InternalError("Effective plane A missing".into())
                 })?;
-                let cylinder = surface_b
-                    .as_any()
-                    .downcast_ref::<Cylinder>()
-                    .ok_or_else(|| {
-                        OperationError::InternalError("Cylinder downcast failed".into())
-                    })?;
-                solve_plane_cylinder(
-                    model, &edge, edge_id, face_a, face_b, plane, cylinder,
-                    /*plane_is_a=*/ true, schedule, options,
-                )
+                match effective_cylinder(surface_b)? {
+                    Some(cylinder) => solve_plane_cylinder(
+                        model, &edge, edge_id, face_a, face_b, plane, &cylinder,
+                        /*plane_is_a=*/ true, schedule, options,
+                    ),
+                    None => Ok(None),
+                }
             }
             (SurfaceType::Cylinder, SurfaceType::Plane) => {
-                let cylinder = surface_a
-                    .as_any()
-                    .downcast_ref::<Cylinder>()
-                    .ok_or_else(|| {
-                        OperationError::InternalError("Cylinder downcast failed".into())
-                    })?;
                 let plane = effective_plane_b.as_ref().ok_or_else(|| {
                     OperationError::InternalError("Effective plane B missing".into())
                 })?;
-                solve_plane_cylinder(
-                    model, &edge, edge_id, face_a, face_b, plane, cylinder,
-                    /*plane_is_a=*/ false, schedule, options,
-                )
+                match effective_cylinder(surface_a)? {
+                    Some(cylinder) => solve_plane_cylinder(
+                        model, &edge, edge_id, face_a, face_b, plane, &cylinder,
+                        /*plane_is_a=*/ false, schedule, options,
+                    ),
+                    None => Ok(None),
+                }
             }
             (SurfaceType::Plane, SurfaceType::Sphere) => {
                 let plane = effective_plane_a.as_ref().ok_or_else(|| {
@@ -1052,6 +1049,18 @@ fn evaluate_plane_cyl_geometry(
     Ok((n_plane, n_cyl, radial_dir, dihedral, edge_mid))
 }
 
+/// The cylinder a surface that calls itself one is: a wall, or an earlier round
+/// along a straight edge. `None` for a round along a bent one.
+fn effective_cylinder(surface: &dyn Surface) -> OperationResult<Option<Cylinder>> {
+    let Some((on, axis, radius)) = straight_round(surface) else {
+        return Ok(None);
+    };
+    match surface.as_any().downcast_ref::<Cylinder>() {
+        Some(whole) => Ok(Some(*whole)),
+        None => Ok(Some(Cylinder::new(on, axis, radius)?)),
+    }
+}
+
 /// Closed-form spine + rail solve for a planar face adjacent to a
 /// cylindrical face.
 ///
@@ -1079,7 +1088,7 @@ fn evaluate_plane_cyl_geometry(
 /// surface that face holds — the dispatcher relies on this so
 /// downstream consumers see rails in the same order as their face
 /// arguments.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Reason: one edge, its two faces and what is asked for.
 fn solve_plane_cylinder(
     model: &BRepModel,
     edge: &Edge,
@@ -1974,6 +1983,10 @@ fn corrector(
         if gap >= prev_gap * (1.0 - 1e-6) {
             stall += 1;
             if stall >= CORRECTOR_STALL_LIMIT {
+                if let Some(found) = settle([surface_a, surface_b], seed_center, radius, tolerance)
+                {
+                    return Ok(found);
+                }
                 if trace {
                     emit_corrector_trace(
                         "stall",
@@ -2045,6 +2058,9 @@ fn corrector(
         )
     })?;
     if best_gap > target * 10.0 {
+        if let Some(found) = settle([surface_a, surface_b], seed_center, radius, tolerance) {
+            return Ok(found);
+        }
         if trace {
             emit_corrector_trace(
                 "iter_cap",
@@ -2065,6 +2081,54 @@ fn corrector(
         )));
     }
     Ok((best_c, best_a, best_b, MAX_CORRECTOR_ITERS))
+}
+
+/// The ball's place by Newton's method, for [`corrector`] where taking the middle
+/// comes too slowly: two faces that meet at a sharp or a blunt angle gain hardly
+/// half a digit a round there. Each step goes the least way that brings the ball
+/// to its radius off both faces' tangent planes. What the middle finds in time
+/// stays as it is, so a recorded fillet replays to the same numbers.
+fn settle(
+    surfaces: [&dyn Surface; 2],
+    seed: Point3,
+    radius: f64,
+    tolerance: Tolerance,
+) -> Option<(Point3, Point3, Point3, usize)> {
+    const STEPS: usize = 24;
+    let target = tolerance.distance().max(1e-9);
+    let mut center = seed;
+    let mut settled: Option<(Point3, Point3, Point3, usize)> = None;
+    let mut last = f64::INFINITY;
+    for step in 1..=STEPS {
+        let mut contacts = [center; 2];
+        let mut away = [Vector3::ZERO; 2];
+        let mut short = [0.0; 2];
+        for (k, surface) in surfaces.iter().enumerate() {
+            let (u, v) = surface.closest_point(&center, tolerance).ok()?;
+            contacts[k] = surface.point_at(u, v).ok()?;
+            let off = center - contacts[k];
+            short[k] = radius - off.magnitude();
+            away[k] = off.normalize().ok()?;
+        }
+        let gap = short[0].abs().max(short[1].abs());
+        // On to rounding: a further step costs little and doubles the digits.
+        if gap >= last {
+            return settled;
+        }
+        last = gap;
+        if gap <= target {
+            settled = Some((center, contacts[0], contacts[1], step));
+        }
+        let along = away[0].dot(&away[1]);
+        let det = 1.0 - along * along;
+        if det <= f64::EPSILON {
+            return settled;
+        }
+        let one = (short[0] - along * short[1]) / det;
+        let two = (short[1] - along * short[0]) / det;
+        center = center + away[0] * one + away[1] * two;
+    }
+    settled
 }
 
 /// Print a per-iteration residual trace to stderr for a diverging
@@ -2160,6 +2224,24 @@ fn solve_marching(
     }
 
     let offset_sign = if dihedral > 0.0 { -1.0 } else { 1.0 };
+
+    // Between walls that run straight along a straight edge nothing has to be
+    // marched.
+    if let Some(radius) = schedule_constant_value(schedule) {
+        let exact = super::parallel_walls::solve(
+            &model.curves,
+            edge,
+            [surface_a, surface_b],
+            [n_a_mid, n_b_mid],
+            offset_sign,
+            radius,
+            (options.edge_param_trim, options.min_samples),
+            options.tolerance,
+        )?;
+        if let Some(rail) = exact {
+            return Ok(rail);
+        }
+    }
 
     // 2. Sampling cadence. Honor `min_samples`; cap at `max_samples`.
     //    Marching needs ≥ 4 samples to fit a cubic NURBS later, but

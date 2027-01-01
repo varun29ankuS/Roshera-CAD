@@ -883,6 +883,61 @@ impl NurbsCurve {
         NurbsCurve::new(rev_points, rev_weights, rev_knots, self.degree)
     }
 
+    /// The same curve over the same parameters, its knot vector clamped: each
+    /// end of the domain repeated `degree + 1` times, so that the first and
+    /// last control points are its ends and no knot lies outside the domain.
+    ///
+    /// A periodic spline is often written with knots running past both ends of
+    /// its domain; its end control points are then not on it. Exact: knots are
+    /// inserted at the two ends and what lies past them is dropped (Piegl &
+    /// Tiller, "The NURBS Book", §5.2 and §12.1). A clamped curve comes back
+    /// as it is.
+    pub fn clamped(&self) -> MathResult<NurbsCurve> {
+        let p = self.degree;
+        let (lo, hi) = self.parameter_bounds();
+        let bad =
+            |e: &str| MathError::InvalidParameter(format!("The curve cannot be clamped: {e}"));
+        let ends = (self.knots.values().first(), self.knots.values().last());
+        if ends == (Some(&lo), Some(&hi)) {
+            return Ok(self.clone());
+        }
+        let mut c = self.clone();
+        for u in [hi, lo] {
+            let held = c.knots.values().iter().filter(|k| **k == u).count();
+            c.insert_knot(u, p.saturating_sub(held)).map_err(bad)?;
+        }
+        let knots = c.knots.values();
+        let (Some(last_lo), Some(first_hi)) = (
+            knots.iter().rposition(|k| *k == lo),
+            knots.iter().position(|k| *k == hi),
+        ) else {
+            return Err(bad("its domain has no ends"));
+        };
+        // The point at an end of the domain is the control point whose `p`
+        // knots are all that end.
+        let (from, to) = (last_lo.saturating_sub(p), first_hi);
+        if from >= to || to > c.control_points.len() {
+            return Err(bad("its domain is empty"));
+        }
+        let mut clamped = vec![lo; p + 1];
+        clamped.extend_from_slice(&knots[last_lo + 1..first_hi]);
+        clamped.extend(std::iter::repeat_n(hi, p + 1));
+        NurbsCurve::new(
+            c.control_points[from..to].to_vec(),
+            c.weights[from..to].to_vec(),
+            clamped,
+            p,
+        )
+        .map_err(bad)
+    }
+
+    /// Whether knots lie outside the curve's domain.
+    fn runs_past_its_domain(&self) -> bool {
+        let (lo, hi) = self.parameter_bounds();
+        let k = self.knots.values();
+        k.first().is_some_and(|a| *a < lo) || k.last().is_some_and(|b| *b > hi)
+    }
+
     /// Split the curve at parameter `u`, returning `(left, right)`.
     ///
     /// Uses knot insertion to bring the multiplicity at `u` up to `degree`
@@ -899,6 +954,11 @@ impl NurbsCurve {
                 "Split parameter {} outside open interval ({}, {})",
                 u, u_min, u_max
             )));
+        }
+        // The halves are cut from the ends of the knot vector, which must be
+        // the ends of the domain.
+        if self.runs_past_its_domain() {
+            return self.clamped()?.split(u);
         }
 
         let p = self.degree;
@@ -983,6 +1043,9 @@ impl NurbsCurve {
     /// If `u1 > u2`, the arguments are swapped. Requires `u_min <= u1, u2 <= u_max`.
     /// The returned curve has knot vector normalized to span `[0, 1]`.
     pub fn subcurve(&self, u1: f64, u2: f64) -> MathResult<NurbsCurve> {
+        if self.runs_past_its_domain() {
+            return self.clamped()?.subcurve(u1, u2);
+        }
         let (lo, hi) = if u1 <= u2 { (u1, u2) } else { (u2, u1) };
         let (u_min, u_max) = self.parameter_bounds();
         if lo < u_min - 1e-12 || hi > u_max + 1e-12 {
@@ -2320,6 +2383,10 @@ pub fn skin_surface_periodic_u(
     let weights = vec![vec![1.0; n_v]; m_u];
     NurbsSurface::new(control_points, weights, knots_u, knots_v, DEG_U, degree_v)
 }
+
+#[cfg(test)]
+#[path = "nurbs_clamped_tests.rs"]
+mod clamped_tests;
 
 #[cfg(test)]
 mod tests {

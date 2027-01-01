@@ -75,7 +75,10 @@ async fn four_top_edges_replay_and_an_older_event_is_refused() {
         assert!((again - live).abs() < 1e-9, "{kind}: {again}, made {live}");
 
         let p = params_of(&mut events, kind).unwrap();
-        assert!(p.as_object_mut().unwrap().remove(key).is_some(), "{kind}");
+        let p = p.as_object_mut().unwrap();
+        assert!(p.remove(key).is_some(), "{kind}");
+        // Nor was there yet another way to make such a round.
+        assert_eq!(p.remove("ride_rims").is_some(), kind == "fillet_edges");
         let mut m = BRepModel::new();
         let outcome = rebuild_model_from_events(&mut m, &events);
         assert_eq!(outcome.events_skipped, 1, "only the {kind} is refused");

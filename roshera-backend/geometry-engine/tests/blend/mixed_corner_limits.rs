@@ -424,14 +424,18 @@ fn a_hole_past_the_end_of_an_edge_is_not_in_its_way() {
         let before = m.calculate_solid_volume(s).unwrap();
         let e = mouth(&m, s);
         assert_eq!(e.len(), 8);
-        let counts = sizes(&m);
         let r = what_it_can(&mut m, s, e, FilletType::Constant(2.0), HOLLOW);
         if !all {
             // One corner lost takes its edges, those take the next corner, and
-            // so on round the mouth: nothing is left.
-            let (_, why) = refused(r.unwrap_err());
-            assert!(why.contains("hole"), "clear by {clear}: {why}");
-            assert_eq!(sizes(&m), counts);
+            // so on round the mouth: what is left are uprights, each alone.
+            let r = r.unwrap_or_else(|e| panic!("clear by {clear}: {e}"));
+            assert!(!r.built_edges.is_empty() && r.built_edges.len() <= 4);
+            assert_eq!(r.built_edges.len() + r.skipped_edges.len(), 8);
+            let c = m.certify_solid(s);
+            assert!(c.is_sound(), "clear by {clear}: {c:?}");
+            let want = r.built_edges.len() as f64 * 4.0 * SLIVER * 10.0;
+            let got = m.calculate_solid_volume(s).unwrap() - before;
+            assert!((got - want).abs() < 1e-6, "{got} for {want}");
             continue;
         }
         let r = r.unwrap_or_else(|e| panic!("clear by {clear}: {e}"));
@@ -540,7 +544,13 @@ fn edges_of_one_kind_at_a_corner_of_both() {
                     let c = m.certify_solid(s);
                     let v = m.calculate_solid_volume(s).unwrap();
                     println!("{what}: made {r:?}, volume {v}, sound {}", c.is_sound());
-                    wrong.push(format!("{what}: made, volume {v}, sound {}", c.is_sound()));
+                    // Each runs on flush to where its walls end, clear of the others.
+                    let by = if up == 0 { 1.0 } else { -1.0 };
+                    let one = (1.0 - std::f64::consts::FRAC_PI_4) * 4.0;
+                    let want = 256.0 + by * one * some.len() as f64;
+                    if !c.is_sound() || (v - want).abs() > 1e-9 * want {
+                        wrong.push(format!("{what}: made, volume {v}, sound {}", c.is_sound()));
+                    }
                 }
             }
         }

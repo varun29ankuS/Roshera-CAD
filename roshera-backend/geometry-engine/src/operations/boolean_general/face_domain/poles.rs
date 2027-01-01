@@ -75,9 +75,10 @@ pub(super) fn opened<'m>(s: &AnalyticSurface, l: Lifted<'m>) -> Lifted<'m> {
     if !(a.kind == TrimKind::Seam && a.piece == b.piece && whole(a) && whole(b)) {
         return l;
     }
-    let (up, down) = if runs(a) > 0.0 { (a, b) } else { (b, a) };
-    let turn = TAU + down.uv1.x - up.uv0.x;
-    let up = shifted(std::slice::from_ref(up), Vector2::new(turn, 0.0));
+    // Its angle at a pole is off by rounding, and by another each way it is run: one side
+    // is the other run back, a whole turn on, or a strip between them is on neither.
+    let down = if runs(a) > 0.0 { b } else { a };
+    let up = shifted(&[down.reversed()], Vector2::new(TAU, 0.0));
     let mut trims = vec![down.clone()];
     if let Some(up) = up.into_iter().next() {
         let (foot, top) = (
@@ -125,4 +126,79 @@ pub(super) fn poles_past(s: &AnalyticSurface, ks: &dyn Surface) -> Vec<Point3> {
         .into_iter()
         .filter(|p| p.distance(&from).min(p.distance(&to)) > tol::BAND)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::domain::Where;
+    use super::super::face_domain;
+    use crate::math::{Matrix4, Point3, Vector3};
+    use crate::operations::transform::{transform_solid, TransformOptions};
+    use crate::primitives::topology_builder::{BRepModel, GeometryId, TopologyBuilder};
+
+    /// A whole ball holds every point of itself, however near its seam and whichever way
+    /// it is turned.
+    #[test]
+    fn a_ball_holds_its_points_by_its_seam() {
+        const R: f64 = 7.3;
+        for turn in [0.0, 0.1, 0.5, 0.83, 1.0, 2.0, 3.0] {
+            let mut m = BRepModel::new();
+            let made = TopologyBuilder::new(&mut m).create_sphere_3d(Point3::ORIGIN, R);
+            let Ok(GeometryId::Solid(s)) = made else {
+                panic!("a ball");
+            };
+            let pose = Matrix4::rotation_z(turn);
+            transform_solid(&mut m, s, pose, TransformOptions::default()).expect("turned");
+            let (face, _) = m.faces.iter().next().expect("its face");
+            let dom = face_domain(&m, face).expect("its domain");
+            for off in [0.0, 1e-16, 1e-15, 1e-14, 1e-13, 1e-12, 1e-11, 1e-10] {
+                for (lon, lat) in [(off, 0.0), (-off, 0.0), (off, 0.0034), (-off, 0.0034)] {
+                    let (a, b): (f64, f64) = (lon + turn, lat);
+                    let p = Vector3::new(a.cos() * b.cos(), a.sin() * b.cos(), b.sin()) * R;
+                    if matches!(dom.locate(p), Where::Inside(_)) {
+                        continue;
+                    }
+                    let uv = dom.surface.project(p);
+                    let turns = [-1.0, 0.0, 1.0].map(|k| {
+                        let mut q = uv;
+                        q.x += k * std::f64::consts::TAU;
+                        (q.x, dom.turns_clear(q))
+                    });
+                    let sides: Vec<_> = (dom.trims())
+                        .map(|t| (t.kind, t.uv0, t.uv1, t.t0, t.t1))
+                        .collect();
+                    panic!("turned {turn}, {lon:e} {lat}: {turns:?} of {sides:?}");
+                }
+            }
+        }
+    }
+    /// Two balls sharing a thin lens on the first's seam share it whichever way they are
+    /// turned.
+    #[test]
+    fn a_lens_on_a_seam_is_kept() {
+        const LENS: f64 = 9.646_656e-8;
+        for turn in [0.0, 0.1, 0.5, 0.83, 2.0] {
+            let mut m = BRepModel::new();
+            let balls = [(0.0, 7.3), (12.5999, 5.3)].map(|(x, r)| {
+                let at = Point3::new(x, 0.0, 0.0);
+                let made = TopologyBuilder::new(&mut m).create_sphere_3d(at, r);
+                let Ok(GeometryId::Solid(s)) = made else {
+                    panic!("a ball");
+                };
+                let pose = Matrix4::rotation_z(turn);
+                transform_solid(&mut m, s, pose, TransformOptions::default()).expect("turned");
+                s
+            });
+            let both = crate::operations::boolean_general::boolean(
+                &mut m,
+                balls[0],
+                balls[1],
+                crate::operations::BooleanOp::Intersection,
+                Default::default(),
+            );
+            let both = both.unwrap_or_else(|e| panic!("turned {turn}: {e}"));
+            let got = m.calculate_solid_volume(both).expect("a volume");
+            assert!((got - LENS).abs() < 1e-6 * LENS, "turned {turn}: {got:e}");
+        }
+    }
 }

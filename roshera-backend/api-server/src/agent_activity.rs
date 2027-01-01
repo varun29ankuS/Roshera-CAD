@@ -641,6 +641,9 @@ fn is_geometry_route_literal(segment: &str) -> bool {
             | "extrude"
             | "revolve"
             | "nurbs_loft"
+            | "height_field"
+            | "scaled_loft"
+            | "path_sweep"
             | "boolean"
             | "fillet"
             | "chamfer"
@@ -677,6 +680,9 @@ fn describe_operation(method: &Method, path: &str, body: Option<&Value>) -> Opti
         ["geometry", "extrude"] if post => "extrude",
         ["geometry", "revolve"] if post => "revolve",
         ["geometry", "nurbs_loft"] if post => "loft",
+        ["geometry", "height_field"] if post => "height field",
+        ["geometry", "scaled_loft"] if post => "scaled loft",
+        ["geometry", "path_sweep"] if post => "sweep along a path",
         ["geometry", "boolean"] if post => {
             let op = body
                 .and_then(|b| b.get("operation"))

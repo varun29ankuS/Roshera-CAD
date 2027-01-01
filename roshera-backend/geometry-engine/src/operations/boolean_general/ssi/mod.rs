@@ -63,6 +63,8 @@ pub enum BranchCurve {
     Solved(Box<SolvedBranch>),
     /// A spiral about a thread's axis.
     Spiral(Spiral),
+    /// The exact section of a wall swept from a spline or a conic.
+    Spline(Box<NurbsCurve>),
 }
 
 impl BranchCurve {
@@ -77,6 +79,7 @@ impl BranchCurve {
             BranchCurve::Swept(c) => c.as_ref(),
             BranchCurve::Solved(c) => c.as_ref(),
             BranchCurve::Spiral(c) => c,
+            BranchCurve::Spline(c) => c.as_ref(),
         }
     }
 
@@ -149,6 +152,7 @@ mod conic;
 mod march;
 mod quadric;
 mod ruled;
+mod shelf;
 pub mod solve;
 pub(crate) mod sweep;
 pub(crate) mod threads;
@@ -911,7 +915,15 @@ fn closed_form(a: &AnalyticSurface, b: &AnalyticSurface, region: &BBox) -> Optio
             };
         }
         (A::Torus { .. }, A::Torus { .. }) => {
-            if let Some(r) = tori::intersect(a, b) {
+            if let Some(r) = tori::intersect(a, b).or_else(|| shelf::intersect(a, b)) {
+                return Some(Ok(r));
+            }
+        }
+        (A::Torus { .. }, A::Cylinder { .. }) | (A::Cylinder { .. }, A::Torus { .. }) => {
+            if let Some(r) = shelf::intersect(a, b).or_else(|| shelf::intersect(b, a)) {
+                return Some(Ok(r));
+            }
+            if let Some(r) = ruled::elbow(a, b, region) {
                 return Some(Ok(r));
             }
         }
@@ -1042,7 +1054,8 @@ pub(crate) fn exact(
             return Ok(whole(meets));
         }
     }
-    let found = solve::intersect(a, b, reach.0, reach.1)?;
+    let found = solve::intersect(a, b, reach.0, reach.1)
+        .inspect_err(|e| tracing::debug!("{e}: {a:?} and {b:?} in {reach:?}"))?;
     let branches = found
         .branches
         .into_iter()
@@ -1061,7 +1074,7 @@ pub(crate) fn exact(
         meets: SurfaceIntersection::Meets {
             branches,
             touching: found.touching,
-            nodes: Vec::new(),
+            nodes: found.nodes,
             cuts: Vec::new(),
         },
         near: found.near,

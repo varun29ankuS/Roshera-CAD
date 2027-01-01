@@ -1,3 +1,7 @@
+// Reason: integration-test crate -- panicking (unwrap/expect/assert) is the
+// test framework's failure mechanism; the workspace production deny stands.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 //! A straight-sided profile swept along a helix: a closed solid of shared
 //! faces, exactly as large as the closed form says, or a refusal that says why.
 

@@ -236,6 +236,23 @@ impl SweptBranch {
         (!self.reversed).then(|| self.part(range))
     }
 
+    /// This piece and `next`, which begins where it ends, as one piece of the branch both
+    /// are of; `None` where they are not, or one is read backwards.
+    pub(crate) fn joined(&self, next: &SweptBranch) -> Option<SweptBranch> {
+        if self.reversed || next.reversed || self.part((0.0, 1.0)) != next.part((0.0, 1.0)) {
+            return None;
+        }
+        let turn = match self.chart {
+            Chart::Arc { .. } => None,
+            Chart::Whole | Chart::Loop { .. } => Some(2.0 * PI),
+        };
+        let (range, closed) = super::solved::ranges_joined(self.range, next.range, turn)?;
+        Some(SweptBranch {
+            closed,
+            ..self.part(range)
+        })
+    }
+
     /// The parameter range.
     pub fn domain(&self) -> (f64, f64) {
         self.range

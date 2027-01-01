@@ -73,7 +73,7 @@
 #![allow(clippy::indexing_slicing)]
 
 use super::diagnostics::BlendFailure;
-use super::edge_blend_topology::{outer_shell_faces_at_vertex, BlendEdgeSurgery};
+use super::edge_blend_topology::{shell_faces_at_vertex, BlendEdgeSurgery};
 use super::{OperationError, OperationResult};
 use crate::math::{Point3, Tolerance, Vector3};
 use crate::primitives::{
@@ -469,7 +469,7 @@ fn plan_one_endpoint(
 
     // Exactly one third face at v, and it must be a straight-spine
     // cylindrical fillet bounded by planar F1/F2.
-    let candidates = outer_shell_faces_at_vertex(model, solid_id, v, &[face1_id, face2_id])?;
+    let candidates = shell_faces_at_vertex(model, solid_id, v, &[face1_id, face2_id])?;
     let [fillet_face] = candidates.as_slice() else {
         return Ok(None);
     };

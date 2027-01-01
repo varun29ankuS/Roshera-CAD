@@ -27,6 +27,9 @@
 //! axis, meets the tube where `(ρ − R)² + z² = r²`, the chord `z = ±√(r² −
 //! (ρ − R)²)` about the torus's middle plane.
 //!
+//! **A bend.** A cylinder as wide as a torus's tube whose axis lies in the plane of
+//! its centre circle: see [`Elbow`]. This one is the kernel's own.
+//!
 //! **Turns.** `h2` is a general trigonometric function of `θ` here, not one
 //! with a single peak, so the turns (its zeros) are found from its signs at
 //! 128 angles, each crossing bisected; a zero it touches without crossing (a
@@ -54,6 +57,7 @@ use crate::operations::boolean_general::jet::{self, Num, V};
 use crate::operations::boolean_general::surface::AnalyticSurface;
 use crate::operations::boolean_general::swept::{map_unit, Chart, SweptBranch};
 use crate::operations::boolean_general::tol;
+use crate::operations::boolean_general::Frame;
 
 type Result<T> = std::result::Result<T, GeneralSsiError>;
 
@@ -331,6 +335,139 @@ impl GeneratorsTorus {
             minor: self.minor * k,
         }
     }
+}
+
+/// The generators of a cylinder as wide as a torus's tube, its axis in the plane
+/// of the torus's centre circle, as a round along a straight edge and one along an
+/// arc make.
+///
+/// With `R` the torus's major radius, `r` both tubes' and `d` from the torus's axis
+/// to the cylinder's, the generator at `θ` lies `x = d + r cos θ` across from the
+/// torus's axis and `r sin θ` above the plane. There the torus is `r cos θ` outside
+/// or inside its centre circle: at `ρ = R ± r cos θ` from its axis. A point `y`
+/// along the generator has `x² + y² = ρ²`, so
+/// `y² = (R − d)(R + d + 2r cos θ)` on the one branch and
+/// `y² = (R + d)(R − d − 2r cos θ)` on the other.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Elbow {
+    /// Where the cylinder's axis passes nearest the torus's.
+    origin: Point3,
+    axis: Vector3,
+    /// Away from the torus's axis.
+    e1: Vector3,
+    e2: Vector3,
+    radius: f64,
+    /// `y² = mean + swing·cos θ`.
+    mean: f64,
+    swing: f64,
+}
+
+impl Elbow {
+    pub(crate) fn chord_t<T: Num>(&self, th: T) -> (V<T>, V<T>, T) {
+        let sc = th.sc();
+        let h2 = T::k(self.mean) + sc.1 * T::k(self.swing);
+        let mid = jet::add(
+            jet::pk(self.origin),
+            jet::scale(radial_t(self.e1, self.e2, sc), T::k(self.radius)),
+        );
+        (mid, jet::vk(self.axis), h2)
+    }
+
+    pub(crate) fn transformed(&self, m: &Matrix4, k: f64) -> Elbow {
+        Elbow {
+            origin: m.transform_point(&self.origin),
+            axis: map_unit(m, self.axis, k),
+            e1: map_unit(m, self.e1, k),
+            e2: map_unit(m, self.e2, k),
+            radius: self.radius * k,
+            mean: self.mean * k * k,
+            swing: self.swing * k * k,
+        }
+    }
+}
+
+/// The intersection of a cylinder and a torus lying as [`Elbow`] describes; `None`
+/// for any other pair, and where a branch only just opens or closes.
+///
+/// Where the axis touches the centre circle the first branch is the circle the
+/// tubes touch along. The branches cross on the tubes' tops and bottoms, where the
+/// axis meets the centre circle.
+pub(super) fn elbow(a: &AnalyticSurface, b: &AnalyticSurface, region: &BBox) -> Option<Ssi> {
+    let (c, t) = match (a, b) {
+        (AnalyticSurface::Cylinder { .. }, AnalyticSurface::Torus { .. }) => (a, b),
+        (AnalyticSurface::Torus { .. }, AnalyticSurface::Cylinder { .. }) => (b, a),
+        _ => return None,
+    };
+    let (
+        AnalyticSurface::Cylinder { frame, radius },
+        AnalyticSurface::Torus {
+            frame: tf,
+            major,
+            minor,
+        },
+    ) = (*c, *t)
+    else {
+        return None;
+    };
+    let (axis, up) = (frame.z, tf.z);
+    let to = tf.origin - frame.origin;
+    if (radius - minor).abs() > tol::LINEAR
+        || major <= minor + tol::LINEAR
+        || axis.dot(&up).abs() > tol::ANGULAR
+        || to.dot(&up).abs() > tol::LINEAR
+    {
+        return None;
+    }
+    let origin = frame.origin + axis * to.dot(&axis);
+    let across = origin - tf.origin;
+    let d = across.magnitude();
+    if d <= tol::LINEAR {
+        return None;
+    }
+    let e1 = across * (1.0 / d);
+    let e2 = axis.cross(&e1);
+    let keep = |p: Point3| a.distance(p) <= tol::LINEAR && b.distance(p) <= tol::LINEAR;
+    let of = |mean: f64, swing: f64| {
+        Swept::Elbow(Elbow {
+            origin,
+            axis,
+            e1,
+            e2,
+            radius,
+            mean,
+            swing,
+        })
+    };
+    let mut out = Out::new(region, a, b);
+    let (inside, beside) = (major - d, major + d);
+    if inside.abs() <= tol::LINEAR {
+        let frame = Frame::new(origin, axis, e1)?;
+        let circle = super::circle_curve(frame, radius, true);
+        out.found.curves.push(circle);
+    } else {
+        let first = of(inside * beside, 2.0 * inside * radius);
+        loops(first, &mut out, &keep, radius)?;
+    }
+    let second = of(beside * inside, -2.0 * beside * radius);
+    loops(second, &mut out, &keep, radius)?;
+    if inside >= -tol::LINEAR {
+        let along = (inside * beside).max(0.0).sqrt();
+        for top in [radius, -radius] {
+            for side in [along, -along] {
+                let p = origin + axis * side + e2 * top;
+                if !out
+                    .found
+                    .nodes
+                    .iter()
+                    .any(|q| q.distance(&p) <= tol::LINEAR)
+                {
+                    out.found.nodes.push(p);
+                }
+            }
+        }
+    }
+    Some(Ssi::Curves(out.found))
 }
 
 /// The rulings of `s`, a cylinder or a cone.

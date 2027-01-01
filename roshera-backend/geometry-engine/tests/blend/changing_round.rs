@@ -13,6 +13,7 @@ use super::mixed_corner::{boxed, edges_of, less, options, position, HOLLOW};
 use geometry_engine::math::{Point3, Tolerance, Vector3};
 use geometry_engine::operations::extrude::{extrude_profile_regions, ProfileLoop, ProfileRegion};
 use geometry_engine::operations::fillet::{fillet_edges, FilletType};
+use geometry_engine::operations::OperationError;
 use geometry_engine::primitives::boundary_mass_properties::integrate_solid_exact_boundary;
 use geometry_engine::primitives::edge::EdgeId;
 use geometry_engine::primitives::face::FaceId;
@@ -395,4 +396,98 @@ fn a_changing_round_follows_a_round_wall() {
     let want = FRAC_PI_4 * big * big * h - took;
     let got = volume(&m, s);
     assert!((got - want).abs() < 2e-5, "volume {got} for {want}");
+}
+
+/// The top of a half-round block has two edges only: the round of one trims the
+/// other at both its ends. A round of one radius takes, by Pappus, half a turn
+/// of the corner's section; one between two radii takes something between.
+#[test]
+fn the_arc_of_a_half_round_top_is_rounded() {
+    use super::coaxial_rims::Piece::{Arc, Line};
+
+    let (big, high) = (10.0, 12.0);
+    let half = |m: &mut BRepModel| {
+        let outer = [Arc(0.0, 0.0, big, 0.0, PI), Line(-big, 0.0, big, 0.0)].map(|p| match p {
+            Arc(x, y, radius, from, to) => ProfileEdge::Arc {
+                center: [x, y],
+                radius,
+                start_angle: from,
+                end_angle: to,
+                ccw: true,
+            },
+            Line(a, b, c, d) => ProfileEdge::Line {
+                start: [a, b],
+                end: [c, d],
+            },
+        });
+        let region = ProfileRegion {
+            outer: ProfileLoop::Edges(outer.to_vec()),
+            holes: Vec::new(),
+        };
+        let tol = Tolerance::default();
+        let (o, x, y) = (Point3::new(0.0, 0.0, 0.0), Vector3::X, Vector3::Y);
+        let s = extrude_profile_regions(m, o, x, y, &[region], high, None, tol).unwrap();
+        let arc = edges_of(m, s).into_keys().find(|&e| {
+            let p = m.edges.get(e).unwrap().evaluate(0.5, &m.curves).unwrap();
+            (p - Point3::new(0.0, big, high)).magnitude() < 1e-9
+        });
+        (s, arc.expect("the arc round the top"))
+    };
+    let left = |r: f64| {
+        let corner = (1.0 - PI / 4.0) * r * r;
+        let out = big - r * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI);
+        PI * (0.5 * big * big * high - corner * out)
+    };
+    let rounded = |kind: FilletType| {
+        let mut m = BRepModel::new();
+        let (s, e) = half(&mut m);
+        let e = vec![e];
+        fillet_edges(&mut m, s, e, options(kind, HOLLOW)).unwrap();
+        let c = m.certify_solid(s);
+        assert!(c.is_sound(), "{c:?}");
+        volume(&m, s)
+    };
+    assert!((rounded(FilletType::Constant(1.5)) - left(1.5)).abs() < 1e-6);
+    for (a, b) in [(1.0, 2.0), (2.0, 1.0)] {
+        let got = rounded(FilletType::Variable(a, b));
+        assert!(left(2.0) < got && got < left(1.0), "{got}");
+        // Nearly what the sections alone would take, one by one.
+        let steps = 4000;
+        let sum: f64 = (0..steps)
+            .map(|i| left(1.0 + (f64::from(i) + 0.5) / f64::from(steps)))
+            .sum();
+        assert!((got - sum / f64::from(steps)).abs() < 0.5, "{got}");
+    }
+}
+
+/// A closed edge has no ends: from one radius to another the round would jump
+/// where it comes round again, so it is told so. The same radius twice is one.
+#[test]
+fn a_closed_edge_takes_one_radius() {
+    use super::coaxial_rims::{rim, turned, Piece::Line};
+
+    let (big, high) = (5.0, 4.0);
+    let post = [
+        Line(0.0, 0.0, big, 0.0),
+        Line(big, 0.0, big, high),
+        Line(big, high, 0.0, high),
+        Line(0.0, high, 0.0, 0.0),
+    ];
+    let round = |kind: FilletType| {
+        let mut m = BRepModel::new();
+        let s = turned(&mut m, &post);
+        let e = rim(&m, s, (big, high));
+        let made = fillet_edges(&mut m, s, vec![e], options(kind, HOLLOW));
+        made.map(|_| volume(&m, s))
+    };
+    let why = round(FilletType::Variable(0.5, 0.8)).unwrap_err();
+    let told = matches!(why, OperationError::InvalidInput { .. });
+    assert!(told && why.to_string().contains("no ends"), "{why}");
+    let whole = PI * big * big * high;
+    let left = |r: f64| {
+        let inward = (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI);
+        whole - 2.0 * PI * SPANDREL * r * r * (big - inward * r)
+    };
+    let got = round(FilletType::Variable(0.5, 0.5)).unwrap();
+    assert!((got - left(0.5)).abs() < 1e-7, "{got}");
 }

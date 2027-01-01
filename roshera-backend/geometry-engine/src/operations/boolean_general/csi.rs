@@ -419,19 +419,28 @@ fn line_torus(o: Point3, d: Vector3, s: &AnalyticSurface, range: (f64, f64)) -> 
     }
 }
 
-/// Where the ray `o + t·d`, `t ≥ 0`, crosses the torus `s` ([`line_torus`]);
-/// `None` where it touches it: where the quartic is stationary within the
-/// tolerance of the surface (a graze, or the ray starting on it), which side
-/// the ray passes is not read.
-pub(crate) fn ray_torus(o: Point3, d: Vector3, s: &AnalyticSurface) -> Option<Vec<f64>> {
+/// Where a ray crosses a torus, and where it touches it.
+#[derive(Default)]
+pub(crate) struct TorusRay {
+    pub(crate) crosses: Vec<f64>,
+    /// Where the quartic is stationary within the tolerance of the surface (a
+    /// graze), or the ray starts on it: which side it passes there is not read.
+    pub(crate) touches: Vec<f64>,
+}
+
+/// Where the ray `o + t·d`, `t ≥ 0`, crosses the torus `s` ([`line_torus`]), and
+/// where it touches it.
+pub(crate) fn ray_torus(o: Point3, d: Vector3, s: &AnalyticSurface) -> TorusRay {
     let Some(knots) = torus_knots(o, d, s, (0.0, f64::INFINITY)) else {
-        return Some(Vec::new());
+        return TorusRay::default();
     };
     let mut f = |t: f64| signed_distance(s, o + d * t);
-    if knots.iter().any(|&t| f(t).abs() <= tol::LINEAR) {
-        return None;
+    let touches = knots.iter().copied().filter(|&t| f(t).abs() <= tol::LINEAR);
+    let touches = touches.collect();
+    TorusRay {
+        crosses: roots_between(&mut f, &knots, TOUCH),
+        touches,
     }
-    Some(roots_between(&mut f, &knots, TOUCH))
 }
 
 /// The line `o + t·d` over `range` against the torus `s`: the stretch within

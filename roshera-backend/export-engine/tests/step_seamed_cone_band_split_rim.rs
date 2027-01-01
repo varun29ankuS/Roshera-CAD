@@ -135,6 +135,72 @@ fn a_shallow_seamed_cone_band_with_a_split_rim_is_valid() {
     band_validates(&frustum(3.0, 9.0, 2.0));
 }
 
+/// A part saved while edges read against their circle were marked as reversed though their
+/// curves already ran the edges' way opens sound.
+#[test]
+fn a_part_saved_with_its_arcs_turned_twice_opens_sound() {
+    use export_engine::formats::ros::{
+        export_brep_to_ros, import_ros, RosExportOptions, RosExportPayload,
+    };
+    use export_engine::formats::ros_geometry::RosGeometry;
+    use export_engine::formats::{ros_snapshot::BRepSnapshot, Reading};
+    use geometry_engine::primitives::edge::EdgeOrientation;
+    use geometry_engine::primitives::topology_builder::BRepModel;
+    use geometry_engine::primitives::validation::{validate_solid_scoped, ValidationLevel};
+    let step = envelope(&frustum(3.0, 5.0, 2.0));
+    let (mut model, _) = ExportEngine::new()
+        .import_step_content(&step, "band")
+        .expect("imports");
+    let arcs: Vec<u32> = model.edges.iter().map(|(id, _)| id).collect();
+    let mut turned = 0;
+    for id in arcs {
+        let edge = model.edges.get_mut(id).expect("edge");
+        if edge.start_vertex != edge.end_vertex {
+            edge.orientation = EdgeOrientation::Backward;
+            turned += 1;
+        }
+    }
+    assert_eq!(turned, 5, "the seam and the four arcs");
+    let solid = model.solids.iter().next().map(|(id, _)| id).expect("solid");
+    let found = validate_solid_scoped(&model, solid, model.tolerance(), ValidationLevel::Standard);
+    assert!(!found.is_valid, "told as it is");
+    let dir = tempfile::tempdir().expect("dir");
+    let at = dir.path().join("band.ros");
+    let payload = RosExportPayload {
+        model: &model,
+        history: None,
+        aipr: None,
+    };
+    let run = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    run.block_on(export_brep_to_ros(
+        payload,
+        &at,
+        RosExportOptions::default(),
+    ))
+    .expect("saved");
+    let mut opened = run
+        .block_on(import_ros(&at, None))
+        .and_then(|i| i.into_model())
+        .expect("opened");
+    let sound = |model: &mut BRepModel, how: &str| {
+        let solid = model.solids.iter().next().map(|(id, _)| id).expect("solid");
+        let found =
+            validate_solid_scoped(model, solid, model.tolerance(), ValidationLevel::Standard);
+        assert!(found.is_valid, "{how}: {:?}", found.errors);
+        let cert = model.certify_solid(solid);
+        assert!(cert.is_sound(), "{how}: {:?}", cert.errors);
+    };
+    sound(&mut opened, "saved now");
+    // And as the first kind of file held it.
+    let first = BRepSnapshot::from_model(&model).expect("the first kind of file");
+    let mut first = RosGeometry::Snapshot(Box::new(first))
+        .to_model(Reading::First)
+        .expect("opened");
+    sound(&mut first, "saved by the first kind");
+}
+
 /// A steep wall (about 14 degrees off the axis).
 #[test]
 fn a_steep_seamed_cone_band_with_a_split_rim_is_valid() {

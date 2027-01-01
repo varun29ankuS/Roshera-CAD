@@ -12,8 +12,11 @@
 use super::changing_round::{edge_between, volume};
 use super::coaxial_rims::{largest_named, least_named};
 use super::fillet_chamfer_dihedral_matrix::extrude_polygon;
+use super::joined_blends::outline;
 use super::mixed_corner::{edges_of, options, HOLLOW};
+use super::swallowed_corners::taken;
 use geometry_engine::math::Vector3;
+use geometry_engine::operations::chamfer::{chamfer_edges, ChamferOptions, ChamferType};
 use geometry_engine::operations::fillet::{fillet_edges, FilletType};
 use geometry_engine::primitives::edge::EdgeId;
 use geometry_engine::primitives::solid::SolidId;
@@ -276,7 +279,9 @@ fn rounds_that_meet_share_the_room_between_them() {
         ("a hexagon", &six, 2.6, true),
         ("an L", &foot, 1.16, true),
         ("a gable", &gable, 1.65, true),
-        ("a gable", &gable, 1.7, false),
+        // One side of the top is gone, and the rounds beside it meet.
+        ("a gable", &gable, 1.7, true),
+        ("a gable", &gable, 1.75, false),
         ("a hexagon", &six, 3.6, false),
     ] {
         let mut m = BRepModel::new();
@@ -292,7 +297,12 @@ fn rounds_that_meet_share_the_room_between_them() {
         let done = fillet_edges(&mut m, s, edges, options(FilletType::Constant(r), HOLLOW));
         match (done, fits) {
             (Ok(_), true) => {
-                let (got, want) = (volume(&m, s), whole - round_the_top(plan, r));
+                let took = if r < top_limit(plan) {
+                    round_the_top(plan, r)
+                } else {
+                    whole - under_rounds(plan, r)
+                };
+                let (got, want) = (volume(&m, s), whole - took);
                 if (got - want).abs() > 1e-6 || !m.certify_solid(s).is_sound() {
                     wrong.push(format!("{what}: {got} not {want}"));
                 }
@@ -385,6 +395,45 @@ fn round_the_top(plan: &Plan, r: f64) -> f64 {
     round * r * r * (1.0 - FRAC_PI_4) - corners * r.powi(3) * (5.0 / 3.0 - FRAC_PI_2)
 }
 
+/// What is left of a block over a plan without corners that turn back under rounds of
+/// its whole top: at each height the plan, every side moved in as far as its round is
+/// there.
+fn under_rounds(plan: &Plan, r: f64) -> f64 {
+    let n = plan.len();
+    let moved_in = |by: f64| {
+        let mut left = plan.clone();
+        for i in 0..n {
+            let (a, b) = (plan[i], plan[(i + 1) % n]);
+            let long = (b.0 - a.0).hypot(b.1 - a.1);
+            let (x, y) = (-(b.1 - a.1) / long, (b.0 - a.0) / long);
+            let off = |p: (f64, f64)| (p.0 - a.0) * x + (p.1 - a.1) * y - by;
+            let mut kept = Vec::new();
+            for j in 0..left.len() {
+                let (p, q) = (left[j], left[(j + 1) % left.len()]);
+                let (u, v) = (off(p), off(q));
+                if u >= 0.0 {
+                    kept.push(p);
+                }
+                if (u >= 0.0) != (v >= 0.0) {
+                    let t = u / (u - v);
+                    kept.push((p.0 + t * (q.0 - p.0), p.1 + t * (q.1 - p.1)));
+                }
+            }
+            left = kept;
+        }
+        area(&left)
+    };
+    let steps = 20_000;
+    let step = FRAC_PI_2 / f64::from(steps);
+    let round: f64 = (0..steps)
+        .map(|i| {
+            let cos = ((f64::from(i) + 0.5) * step).cos();
+            moved_in(r * (1.0 - cos)) * r * cos * step
+        })
+        .sum();
+    area(plan) * (TALL - r) + round
+}
+
 /// The radius at which the rounds of the whole top leave nothing of one side of a
 /// plan without corners that turn back.
 fn top_limit(plan: &Plan) -> f64 {
@@ -398,36 +447,68 @@ fn top_limit(plan: &Plan) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
-/// Round the top of a block with one upright edge rounded already: a ball bigger
-/// than that round does not go through it, and the refusal says how big one may be.
+/// Round the top of a block with one upright edge rounded already: a ball no smaller
+/// than that round comes down past it to the walls beside it, and the three corners
+/// left sharp are mitred.
 #[test]
-fn a_ball_too_big_for_an_earlier_round_is_told_its_size() {
-    let plan = vec![(0.0, 0.0), (10.0, 0.0), (10.0, 8.0), (0.0, 8.0)];
-    let mut m = BRepModel::new();
-    let s = extrude_polygon(&mut m, &plan, TALL);
-    let corner = upright(&m, s, plan[1]);
-    fillet_edges(
-        &mut m,
-        s,
-        vec![corner],
-        options(FilletType::Constant(1.0), HOLLOW),
-    )
-    .unwrap();
-    let before = volume(&m, s);
-    let top: Vec<EdgeId> = edges_of(&m, s)
-        .into_keys()
-        .filter(|&e| {
-            let p = m.edges.get(e).unwrap().evaluate(0.5, &m.curves).unwrap();
-            (p.z - TALL).abs() < 1e-9
-        })
-        .collect();
-    assert_eq!(top.len(), 5);
+fn a_ball_too_big_for_an_earlier_round_goes_past_it() {
+    let plan = [[0.0, 0.0], [10.0, 0.0], [10.0, 8.0], [0.0, 8.0]];
     for r in [1.0, 1.3] {
-        let kind = options(FilletType::Constant(r), HOLLOW);
-        let why = fillet_edges(&mut m, s, top.clone(), kind)
-            .unwrap_err()
-            .to_string();
-        assert!((largest_named(&why) - 1.0).abs() < 1e-3, "{r}: {why}");
-        assert_eq!(volume(&m, s), before, "a refusal changes nothing");
+        let mut m = BRepModel::new();
+        let s = extrude_polygon(&mut m, &plan.map(|[x, y]| (x, y)), TALL);
+        let corner = upright(&m, s, (10.0, 0.0));
+        let small = options(FilletType::Constant(1.0), HOLLOW);
+        fillet_edges(&mut m, s, vec![corner], small).unwrap();
+        let before = volume(&m, s);
+        let top: Vec<EdgeId> = edges_of(&m, s)
+            .into_keys()
+            .filter(|&e| {
+                let p = m.edges.get(e).unwrap().evaluate(0.5, &m.curves).unwrap();
+                (p.z - TALL).abs() < 1e-9
+            })
+            .collect();
+        assert_eq!(top.len(), 5);
+        fillet_edges(&mut m, s, top, options(FilletType::Constant(r), HOLLOW)).unwrap();
+        // The straights, the one tight corner, and the mitres, which both strips
+        // of a corner count: the square of how far in the ball leaves the wall.
+        let tight = outline(&plan, &[1.0; 4]);
+        let section = r * r * (1.0 - FRAC_PI_4);
+        let along: f64 = tight.straights.iter().sum();
+        let one = (taken(&tight, &plan, &[1.0; 4], r) - section * along) / 4.0;
+        let mitre = r * r * r * (5.0 / 3.0 - FRAC_PI_2);
+        let want = before - section * 34.0 - one + 3.0 * mitre;
+        let got = volume(&m, s);
+        assert!((got - want).abs() < 1e-8 * want, "{r}: {got}, not {want}");
+        assert!(m.certify_solid(s).is_sound());
+    }
+}
+
+/// Two rounds, or two bevels, down the sides of a rib that take more than its width
+/// between them, by however little: what both of them would take is then less than any
+/// measure of the part shows, and still no such ball fits.
+#[test]
+fn a_hair_more_than_half_a_rib_does_not_fit() {
+    let rib = vec![(0.0, 0.0), (2.0, 0.0), (2.0, 6.0), (0.0, 6.0)];
+    for over in [5e-5, 1e-3, 0.05] {
+        for round in [true, false] {
+            let mut m = BRepModel::new();
+            let s = extrude_polygon(&mut m, &rib, TALL);
+            let edges = vec![upright(&m, s, (2.0, 6.0)), upright(&m, s, (0.0, 6.0))];
+            let before = volume(&m, s);
+            let made = if round {
+                let kind = FilletType::Constant(1.0 + over);
+                fillet_edges(&mut m, s, edges, options(kind, HOLLOW))
+            } else {
+                let bevels = ChamferOptions {
+                    chamfer_type: ChamferType::EqualDistance(1.0 + over),
+                    distance1: 1.0 + over,
+                    distance2: 1.0 + over,
+                    ..Default::default()
+                };
+                chamfer_edges(&mut m, s, edges, bevels)
+            };
+            assert!(made.is_err(), "{over} {round}");
+            assert_eq!(volume(&m, s), before);
+        }
     }
 }

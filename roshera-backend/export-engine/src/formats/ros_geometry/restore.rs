@@ -8,6 +8,7 @@ use super::rows::{
     TOLERANCE_ABSENT, UV_BOUNDS_ABSENT,
 };
 use super::{refused, uuid_to_id};
+use geometry_engine::math::Point3;
 use geometry_engine::primitives::curve::ParameterRange;
 use geometry_engine::primitives::edge::{Edge, EdgeOrientation};
 use geometry_engine::primitives::face::{Face, FaceOrientation};
@@ -93,6 +94,41 @@ pub fn restore(rows: &ModelRows) -> Result<BRepModel, ExportError> {
     *m.allocation_mark.lock() = m.allocation_cursor();
     every_solid_is_whole(&m)?;
     Ok(m)
+}
+
+/// Edges read from STEP against their circle, line or conic were once saved as running
+/// against a curve that already ran their way, so that each began at its end. Such an edge
+/// has its curve end on its vertices only when taken along it, and is turned so. One
+/// closed on a single vertex ends on it either way, and is left.
+pub(super) fn turn_the_twice_turned(m: &mut BRepModel) {
+    let twice: Vec<u32> = m
+        .edges
+        .iter()
+        .filter(|(_, e)| e.orientation == EdgeOrientation::Backward)
+        .filter(|(_, e)| e.start_vertex != e.end_vertex)
+        .filter_map(|(id, e)| {
+            let curve = m.curves.get(e.curve_id)?;
+            let low = curve.point_at(e.param_range.start).ok()?;
+            let high = curve.point_at(e.param_range.end).ok()?;
+            let (from, to) = (
+                m.vertices.get(e.start_vertex)?,
+                m.vertices.get(e.end_vertex)?,
+            );
+            let reach = [e.tolerance, from.tolerance, to.tolerance]
+                .into_iter()
+                .filter(|t| t.is_finite())
+                .fold(m.tolerance.distance(), f64::max);
+            let fits = |a: Point3, b: Point3| {
+                a.distance(&from.point()).max(b.distance(&to.point())) <= reach
+            };
+            (fits(low, high) && !fits(high, low)).then_some(id)
+        })
+        .collect();
+    for id in twice {
+        if let Some(e) = m.edges.get_mut(id) {
+            e.orientation = EdgeOrientation::Forward;
+        }
+    }
 }
 
 /// The ids the stores would keep a slot for though nothing has them.

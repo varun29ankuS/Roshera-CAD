@@ -1222,16 +1222,13 @@ async fn agent_query_part_unknown_id_routes_to_solid_not_found() {
 // =====================================================================
 
 /// Mixed-radii box-corner via the wire — three distinct constants
-/// in a single `radii: [...]` payload. This is the headline
-/// F5-β.5.3 test: the api-server must route through the new
-/// `FilletType::PerEdgeConstant` arm and the kernel's mixed-radii
-/// corner dispatcher must surface its typed
-/// `NonManifoldNeighbourhood` rejection all the way out as a
-/// `blend_failed` HTTP 400.
+/// in a single `radii: [...]` payload. The api-server must route
+/// through the `FilletType::PerEdgeConstant` arm, where the kernel
+/// takes the two smaller rounds round the largest one.
 ///
 /// If the dispatcher silently fell back to the per-edge loop, each
-/// edge would fillet independently and the response would be 200;
-/// the assertion below fails loudly in that regression.
+/// edge would fillet independently, and the rounds would run into one
+/// another at the corner instead of round it.
 #[tokio::test]
 async fn fillet_radii_distinct_constants_routes_through_per_edge_variant() {
     let state = make_test_state().await;
@@ -1244,28 +1241,22 @@ async fn fillet_radii_distinct_constants_routes_through_per_edge_variant() {
     }));
     let (status, body) = dispatch(&state, request).await;
 
-    assert_eq!(
-        status,
-        StatusCode::BAD_REQUEST,
-        "mixed-radii box-corner must surface as 400 blend_failed; body = {body}"
+    assert_eq!(status, StatusCode::OK, "body = {body}");
+    assert_eq!(body["success"], true);
+    let seen = &body["perception"];
+    assert_eq!(seen["sound"], true, "body = {body}");
+    // Six of the box, the three rounds and the one between the smaller two.
+    assert_eq!(seen["face_count"], 10, "body = {body}");
+    // The largest round takes its whole edge. The other two take theirs up to it at
+    // least, and less than their whole edges.
+    let taken = 1000.0 - seen["volume"].as_f64().expect("a volume");
+    let section = |r: f64| (1.0 - std::f64::consts::FRAC_PI_4) * r * r;
+    let rest = section(1.0) + section(1.5);
+    let (least, most) = (
+        section(2.0) * 10.0 + rest * 8.0,
+        section(2.0) * 10.0 + rest * 10.0,
     );
-    assert_eq!(body["success"], false);
-    assert_eq!(
-        body["error_code"], "blend_failed",
-        "wire payload must carry typed blend_failed; body = {body}"
-    );
-    assert_eq!(body["retryable"], false);
-
-    let failure = &body["details"]["failure"];
-    assert_eq!(
-        failure["type"], "VertexBlendUnsupported",
-        "details.failure.type must carry the internally-tagged discriminator; failure = {failure}"
-    );
-    assert_eq!(
-        failure["reason"], "NonManifoldNeighbourhood",
-        "kernel's cap-cap intersection sanity gate must surface as NonManifoldNeighbourhood; \
-         failure = {failure}"
-    );
+    assert!(least < taken && taken < most, "{taken} in {least}..{most}");
 }
 
 /// Uniform-radii box-corner via the wire — three equal constants
@@ -1869,6 +1860,79 @@ async fn fillet_mixed_corner_picks_the_shape() {
             .calculate_solid_volume(solid)
             .expect("volume");
         assert!((volume - want).abs() < 1e-6, "{choice:?}: {volume}");
+    }
+}
+
+/// All eight edges on top of a block with rounded corners: the round and the
+/// bevel go all the way about, past corners the ball follows and corners it is
+/// too big for. Volumes are closed forms.
+#[tokio::test]
+async fn a_top_loop_with_round_corners_is_made_whole() {
+    use geometry_engine::operations::fillet::{fillet_edges, FilletOptions, FilletType};
+    use std::f64::consts::{FRAC_PI_4, PI};
+    const SIDE: f64 = 10.0;
+    const CORNER: f64 = 2.0;
+    let block = SIDE.powi(3) - (4.0 - PI) * CORNER * CORNER * SIDE;
+    // A section of area `a` and moment `m` about the wall, along the loop.
+    let followed = |a: f64, m: f64| a * 4.0 * (SIDE - 2.0 * CORNER) + 2.0 * PI * (CORNER * a - m);
+    let r: f64 = 3.0;
+    let tight = (SIDE * SIDE - (4.0 - PI) * CORNER * CORNER) * r
+        - r * (SIDE - 2.0 * r).powi(2)
+        - r * r * (FRAC_PI_4 * 4.0 * (SIDE - 2.0 * r) + 8.0 * (r - CORNER) / 3.0)
+        - 2.0 / 3.0 * r * 4.0 * (r * CORNER - CORNER * CORNER * (1.0 - FRAC_PI_4));
+    for (round, size, cut) in [
+        (true, 1.0, followed(1.0 - FRAC_PI_4, 5.0 / 6.0 - FRAC_PI_4)),
+        (true, r, tight),
+        (false, 1.0, followed(0.5, 1.0 / 6.0)),
+    ] {
+        let state = make_test_state().await;
+        let (uuid, solid, _) = seed_box(&state, SIDE).await;
+        let edges = {
+            let mut model = state.model.write().await;
+            let pick = |m: &BRepModel, upright: bool| -> Vec<EdgeId> {
+                let at = |v: u32| m.vertices.get(v).expect("vertex").position;
+                let mut found: Vec<EdgeId> = m
+                    .edges
+                    .iter()
+                    .filter(|(_, e)| {
+                        let (a, b) = (at(e.start_vertex), at(e.end_vertex));
+                        if (a[2] - b[2]).abs() > 1.0 {
+                            return upright;
+                        }
+                        !upright && a[2] > 4.9
+                    })
+                    .map(|(id, _)| id)
+                    .collect();
+                found.sort_unstable();
+                found
+            };
+            let uprights = pick(&model, true);
+            assert_eq!(uprights.len(), 4);
+            let options = FilletOptions {
+                fillet_type: FilletType::Constant(CORNER),
+                ..Default::default()
+            };
+            fillet_edges(&mut model, solid, uprights, options).expect("corners");
+            pick(&model, false)
+        };
+        assert_eq!(edges.len(), 8, "four straights and four arcs");
+        let mut request = json!({"object": uuid.to_string(), "edges": edges});
+        let request = if round {
+            request["radius"] = json!(size);
+            fillet_post(request)
+        } else {
+            request["distance"] = json!(size);
+            chamfer_post(request)
+        };
+        let (status, body) = dispatch(&state, request).await;
+        assert_eq!(status, StatusCode::OK, "round {round}, {size}: {body}");
+        let mut model = state.model.write().await;
+        let volume = model.calculate_solid_volume(solid).expect("volume");
+        let want = block - cut;
+        assert!(
+            (volume - want).abs() < 1e-6,
+            "round {round}, {size}: {volume}, not {want}"
+        );
     }
 }
 

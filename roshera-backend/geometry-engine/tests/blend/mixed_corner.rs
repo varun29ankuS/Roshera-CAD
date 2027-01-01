@@ -65,8 +65,10 @@ pub(super) fn stepped(m: &mut BRepModel) -> SolidId {
 }
 
 fn faces_of(m: &BRepModel, s: SolidId) -> Vec<FaceId> {
-    let s = m.solids.get(s).unwrap();
-    m.shells.get(s.outer_shell).unwrap().faces.clone()
+    let shells = m.solids.get(s).unwrap().all_shells().into_iter();
+    shells
+        .flat_map(|s| m.shells.get(s).unwrap().faces.clone())
+        .collect()
 }
 
 /// Each edge of the solid with the faces on it.
@@ -128,7 +130,16 @@ pub(super) fn by_kind(e: &[(EdgeId, Vector3)], convex: f64, concave: f64) -> Fil
     )
 }
 
+/// Why a blend was refused goes with a failing test's output.
+pub(super) fn say_why() {
+    let asked = std::env::var("RUST_LOG").unwrap_or("geometry_engine::blend=debug".into());
+    let log = tracing_subscriber::fmt().with_env_filter(asked);
+    // Set once for all the tests of the program.
+    let _ = log.with_test_writer().try_init();
+}
+
 pub(super) fn options(kind: FilletType, shape: MixedCornerShape) -> FilletOptions {
+    say_why();
     FilletOptions {
         fillet_type: kind,
         radius: 1.0,
@@ -314,7 +325,8 @@ pub(super) fn origin_vertex(m: &BRepModel) -> u32 {
         .0
 }
 
-/// Some of the six edges, mixed: refused by name, nothing changed.
+/// Some of the six edges, mixed, as an event from before rounds ran on past a corner:
+/// refused by name, nothing changed.
 #[test]
 fn some_of_the_six_are_refused_naming_the_corner() {
     let mut m = BRepModel::new();
@@ -335,7 +347,11 @@ fn some_of_the_six_are_refused_naming_the_corner() {
         }
         tried += 1;
         for shape in [HOLLOW, RAISED] {
-            let err = fillet(&mut m, s, ids(&some), FilletType::Constant(1.0), shape).unwrap_err();
+            let old = FilletOptions {
+                ride_rims: false,
+                ..options(FilletType::Constant(1.0), shape)
+            };
+            let err = fillet_edges_reported(&mut m, s, ids(&some), old).unwrap_err();
             let (vertex, why) = refused(err);
             assert_eq!(vertex, corner);
             assert!(why.contains("left sharp"), "{why}");
@@ -793,4 +809,27 @@ fn a_pocket_and_its_rim() {
     let want = sliver * 4.0 * 10.0 - sliver * rim;
     let got = m.calculate_solid_volume(s).unwrap() - before;
     assert!((got - want).abs() < 1e-6, "{got} for {want}");
+}
+
+/// Two of a box's edges that share a corner are rounded and cut against each other, unless the
+/// caller wants no corner made: that is refused as it always was, and the box is left alone.
+#[test]
+fn a_corner_that_is_not_wanted_is_not_made() {
+    for (shape, wanted) in [
+        (MixedCornerShape::Hollow, true),
+        (MixedCornerShape::Refuse, false),
+    ] {
+        let mut m = BRepModel::new();
+        let s = boxed(&mut m, [0.0; 3], [20.0; 3]);
+        let corner = Vector3::new(20.0, 20.0, 20.0);
+        let flat = |e: &(EdgeId, Vector3)| e.1.z.abs() < 0.5;
+        let e = edges_at(&m, s, corner)
+            .into_iter()
+            .filter(flat)
+            .collect::<Vec<_>>();
+        assert_eq!(e.len(), 2);
+        let made = fillet(&mut m, s, ids(&e), FilletType::Constant(3.0), shape);
+        assert_eq!(made.is_ok(), wanted, "{shape:?}: {made:?}");
+        assert_eq!(faces_of(&m, s).len(), if wanted { 8 } else { 6 });
+    }
 }

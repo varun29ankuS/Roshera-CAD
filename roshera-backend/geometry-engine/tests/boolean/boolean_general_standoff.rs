@@ -430,8 +430,7 @@ fn beside(m: &mut BRepModel, gap: f64) -> SolidId {
 const TAPER: f64 = 1e-3;
 
 /// A pin where the rod of [`beside`] stands, as wide at z 0 and hardly
-/// tapered: no freeform face is cut by a cone yet, so one within the margin
-/// is refused.
+/// tapered.
 fn pin(m: &mut BRepModel, gap: f64) -> SolidId {
     let (p, n) = side_at(0.75);
     let off = 1.5 + gap;
@@ -444,35 +443,57 @@ fn pin(m: &mut BRepModel, gap: f64) -> SolidId {
     )
 }
 
-/// What the pin takes of the plate, z 0 to 10.
-fn pinned() -> f64 {
-    let (a, b) = (1.5, 1.5 - 10.0 * TAPER);
-    PI * 10.0 / 3.0 * (a * a + a * b + b * b)
+/// A ring where the rod of [`beside`] stands, as wide and halfway up. No
+/// freeform face is cut by a ring yet, so one within the margin is refused.
+fn ring(m: &mut BRepModel, gap: f64) -> SolidId {
+    let (p, n) = side_at(0.75);
+    let off = 1.5 + gap;
+    let mid = Point3::new(p[0] + n[0] * off, p[1] + n[1] * off, 5.0);
+    solid(
+        TopologyBuilder::new(m)
+            .create_torus_3d(mid, Vector3::Z, 1.0, 0.5)
+            .unwrap(),
+    )
 }
 
-/// What the rod of [`beside`] takes of the plate: its disc's strips along `x`,
-/// each as far as the side, by the midpoint rule.
-fn rodded(gap: f64) -> f64 {
+/// What the ring takes of the plate.
+const RING: f64 = 2.0 * PI * PI * 1.0 * 0.25;
+
+/// How much of a disc of radius `r` lies in the plate, its middle where that of
+/// [`beside`] is: its strips along `x`, each as far as the side, by the midpoint
+/// rule.
+fn disc(gap: f64, r: f64) -> f64 {
     const STEPS: usize = 400_000;
     let (p, n) = side_at(0.75);
     let (x, y) = (p[0] + n[0] * (1.5 + gap), p[1] + n[1] * (1.5 + gap));
     let step = PI / STEPS as f64;
-    let area: f64 = (0..STEPS)
+    (0..STEPS)
         .map(|k| {
             let (sin, cos) = (-0.5 * PI + step * (k as f64 + 0.5)).sin_cos();
-            let half = 1.5 * cos;
-            let side = side_at((y + 1.5 * sin) / 30.0).0[0];
+            let half = r * cos;
+            let side = side_at((y + r * sin) / 30.0).0[0];
             ((x + half).min(side) - (x - half)).max(0.0) * half * step
         })
-        .sum();
-    10.0 * area
+        .sum()
+}
+
+/// What the rod of [`beside`] takes of the plate.
+fn rodded(gap: f64) -> f64 {
+    10.0 * disc(gap, 1.5)
+}
+
+/// What the pin takes of it, z 0 to 10, by Simpson's rule.
+fn pinned(gap: f64) -> f64 {
+    let at = |z: f64| disc(gap, 1.5 - z * TAPER);
+    10.0 / 6.0 * (at(0.0) + 4.0 * at(5.0) + at(10.0))
 }
 
 fn refused(r: &Result<SolidId, GeneralBooleanError>) -> bool {
     matches!(r, Err(GeneralBooleanError::UnsupportedSurface { .. }))
 }
 
-/// Just within the margin the cut is refused, and just past it taken.
+/// Just within the margin the cut is refused for the face, and just past it not:
+/// whatever else then stops it so near is not the margin.
 #[test]
 fn the_margin_is_ten_bands() {
     for (gap, taken) in [
@@ -484,16 +505,54 @@ fn the_margin_is_ten_bands() {
         for (name, plate) in plates() {
             let mut m = BRepModel::new();
             let a = plate(&mut m);
-            let b = pin(&mut m, gap);
+            let b = ring(&mut m, gap);
             let got = boolean(&mut m, a, b, BooleanOp::Difference);
-            if taken {
-                close(volume(&m, got.unwrap()), PLATE - pinned(), name);
+            assert_eq!(!refused(&got), taken, "gap {gap:e} {name}: {got:?}");
+            if let Ok(got) = got {
+                close(volume(&m, got), PLATE - RING, name);
             } else {
-                assert!(refused(&got), "gap {gap:e} {name}: {got:?}");
                 close(volume(&m, a), PLATE, "the plate after a refusal");
             }
         }
     }
+}
+
+/// What the pin takes of the plate `n` of [`plates`], or leaves of it.
+fn pinned_right(gap: f64, n: usize, op: BooleanOp) {
+    let inside = pinned(gap);
+    let want = if op == BooleanOp::Difference {
+        PLATE - inside
+    } else {
+        inside
+    };
+    let mut m = BRepModel::new();
+    let a = plates()[n].1(&mut m);
+    let b = pin(&mut m, gap);
+    let got = boolean(&mut m, a, b, op).unwrap();
+    assert!(m.ground_truth(got).unwrap().certificate.is_sound());
+    let v = volume(&m, got);
+    assert!(
+        (v - want).abs() < 1e-7 * want,
+        "gap {gap:e}: {v} for {want}"
+    );
+}
+
+#[test]
+fn a_pin_either_side_of_the_margin_is_cut_right() {
+    for gap in [0.98 * CLEAR, 1.02 * CLEAR] {
+        pinned_right(gap, 0, BooleanOp::Difference);
+        pinned_right(gap, 1, BooleanOp::Intersection);
+    }
+}
+
+#[test]
+fn a_pin_into_the_side_is_taken_from_it() {
+    pinned_right(-0.5, 0, BooleanOp::Difference);
+}
+
+#[test]
+fn what_a_pin_into_the_side_shares_with_it() {
+    pinned_right(-0.5, 1, BooleanOp::Intersection);
 }
 
 /// The rod of [`beside`] taken from the plate, and kept of it, at each `gap`
@@ -603,7 +662,7 @@ fn the_margin_holds_what_the_edges_declare() {
     ] {
         let mut m = BRepModel::new();
         let a = plates()[1].1(&mut m);
-        let b = pin(&mut m, gap);
+        let b = ring(&mut m, gap);
         for (k, s) in [a, b].into_iter().enumerate() {
             if whose == k || whose == 2 {
                 declare(&mut m, s, DECLARED);
@@ -657,13 +716,7 @@ fn a_side_that_bulges_between_its_edges() {
     let a = bulged(&mut m, 20.0);
     let b = solid(
         TopologyBuilder::new(&mut m)
-            .create_cone_3d(
-                Point3::new(33.0, 22.0, -60.0),
-                Vector3::Z,
-                2.06,
-                1.94,
-                120.0,
-            )
+            .create_torus_3d(Point3::new(33.0, 22.0, 5.0), Vector3::Z, 1.5, 0.5)
             .unwrap(),
     );
     let got = boolean(&mut m, a, b, BooleanOp::Difference);

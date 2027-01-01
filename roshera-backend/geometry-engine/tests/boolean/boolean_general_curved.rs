@@ -14,7 +14,7 @@
 use std::f64::consts::PI;
 
 use geometry_engine::math::{Matrix4, Point3, Vector3};
-use geometry_engine::operations::boolean_general::{self, GeneralBooleanError, GeneralSsiError};
+use geometry_engine::operations::boolean_general::{self, GeneralBooleanError};
 use geometry_engine::operations::transform::{transform_solid, TransformOptions};
 use geometry_engine::operations::{BooleanOp, BooleanOptions};
 use geometry_engine::primitives::solid::{Exactness, MassPropMethod, MassPropertiesMethod};
@@ -402,8 +402,7 @@ fn a_ball_inside_a_box_and_a_ball_apart_from_one() {
 
 /// A cylinder crossed by a torus (their axes square): the cut has no closed
 /// form and is solved. The three results add up. (Until M13 this pair was
-/// refused, and this test held the refusal; the one below holds what is still
-/// refused.)
+/// refused, and this test held the refusal.)
 #[test]
 fn a_cylinder_crossed_by_a_ring_adds_up() {
     let volume = |op: BooleanOp| {
@@ -436,35 +435,62 @@ fn rod_and_ring(m: &mut BRepModel, r: f64, at: Point3) -> (u32, u32) {
 
 /// A thinner cylinder within the ring's tube, its far line touching the tube's
 /// outermost point: across, the cylinder is the rounder of the two, and along,
-/// the ring is, so they cross there as well: a node, which no span proves. It
-/// is refused before anything is written.
+/// the ring is, so they cross there as well, along two curves through one
+/// point. What they share, by quadrature over the cylinder's end of how far
+/// along it the ring reaches.
 #[test]
-fn a_node_of_two_curved_faces_is_refused_and_nothing_is_written() {
-    let mut m = BRepModel::new();
-    let (a, b) = rod_and_ring(&mut m, 0.2, Point3::new(-1.1, 0.0, 0.0));
-    let before = (
-        m.faces.len(),
-        m.edges.len(),
-        m.vertices.len(),
-        m.solids.len(),
-    );
-    for op in [Union, Inter, Diff] {
-        let r = boolean_general::boolean(&mut m, a, b, op, BooleanOptions::default());
+fn a_cylinder_and_a_ring_whose_cut_crosses_itself() {
+    const SHARED: f64 = 0.156_489_391_08;
+    let (rod, ring) = (0.4 * PI, 2.0 * PI * PI * 0.09);
+    for (op, turned, want) in [
+        (Union, false, rod + ring - SHARED),
+        (Inter, false, SHARED),
+        (Diff, false, rod - SHARED),
+        (Diff, true, ring - SHARED),
+    ] {
+        let mut m = BRepModel::new();
+        let (a, b) = rod_and_ring(&mut m, 0.2, Point3::new(-1.1, 0.0, 0.0));
+        let (a, b) = if turned { (b, a) } else { (a, b) };
+        let id = boolean_general::boolean(&mut m, a, b, op, BooleanOptions::default())
+            .unwrap_or_else(|e| panic!("{op:?} {turned}: {e}"));
+        let c = m.certify_solid(id);
+        assert!(c.is_sound(), "{op:?} {turned}: {c:?}");
+        let got = m.calculate_solid_volume(id).unwrap();
         assert!(
-            matches!(
-                r,
-                Err(GeneralBooleanError::Ssi(GeneralSsiError::Unproved(_)))
-            ),
-            "{op:?}: {r:?}"
+            (got - want).abs() < 1e-8,
+            "{op:?} {turned}: {got} for {want}"
         );
     }
-    let after = (
-        m.faces.len(),
-        m.edges.len(),
-        m.vertices.len(),
-        m.solids.len(),
-    );
-    assert_eq!(before, after, "nothing written");
+}
+
+/// Two equal cylinders on one axis but for less than a point is held to, as coordinates
+/// that have been rounded leave them: end to end or one reaching into the other, their
+/// sides are one surface.
+#[test]
+fn cylinders_nearly_on_one_axis() {
+    const R: f64 = 5.0;
+    let area = PI * R * R;
+    for (pose_name, pose) in poses() {
+        for aside in [1e-8, 6e-8] {
+            for (low, op, high) in [
+                (4.0, Union, 10.0),
+                (3.0, Union, 9.0),
+                (3.0, Inter, 1.0),
+                (3.0, Diff, 3.0),
+            ] {
+                let what = format!("{pose_name}, {aside:e} aside from {low}, {op:?}");
+                let mut m = BRepModel::new();
+                let a = cylinder(&mut m, pose, Point3::ORIGIN, R, 4.0);
+                let b = cylinder(&mut m, pose, Point3::new(aside, 0.0, low), R, 6.0);
+                let id = boolean_general::boolean(&mut m, a, b, op, BooleanOptions::default())
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                let c = m.certify_solid(id);
+                assert!(c.is_sound(), "{what}: {c:?}");
+                let (got, want) = (m.calculate_solid_volume(id).unwrap(), area * high);
+                assert!((got - want).abs() < 1e-5, "{what}: {got} for {want}");
+            }
+        }
+    }
 }
 
 /// A cylinder lying on a box's top face, touching it along a line: the

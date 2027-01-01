@@ -335,7 +335,7 @@ pub fn planar_face_outline_closed(
         }
         !*chords_only
             .entry((a.edge.min(b.edge), a.edge.max(b.edge)))
-            .or_insert_with(|| only_the_chords_cross(model, lp, a, b))
+            .or_insert_with(|| only_the_chords_cross(model, lp, a, b, normal))
     };
     let crossings = polygon_crossings(&p2d, MAX_CROSSINGS_EXAMINED, &mut counts);
     if crossings.len() >= MAX_CROSSINGS_EXAMINED {
@@ -365,14 +365,16 @@ pub fn planar_face_outline_closed(
 /// Whether the edges two crossing outline segments lie on meet nowhere but at
 /// a vertex they share, so that only their chords cross: in the tip of a
 /// crescent half a micrometre wide two arcs run nearer each other than their
-/// chords stand off them. Read from the curves, lines and conics only, whose
-/// meetings are found in closed form; any other pair, and an edge with
-/// itself, is left to its chords.
+/// chords stand off them. Read from the curves: the meetings of lines and
+/// conics are found in closed form, and of any other pair one is looked at all
+/// along for the side of the other it is on ([`keeps_to_one_side`]). An edge
+/// with itself is left to its chords.
 fn only_the_chords_cross(
     model: &BRepModel,
     lp: &crate::primitives::r#loop::Loop,
     a: &OutlinePoint,
     b: &OutlinePoint,
+    normal: Vector3,
 ) -> bool {
     if a.is_end || b.is_end || a.edge == b.edge {
         return false;
@@ -382,11 +384,14 @@ fn only_the_chords_cross(
         let curve = model.curves.get(edge.curve_id)?;
         let closed_form = matches!(curve.type_name(), "Line" | "Arc" | "Circle" | "Ellipse");
         let (s, t) = (edge.param_range.start, edge.param_range.end);
-        closed_form.then_some((edge, curve, (s.min(t), s.max(t))))
+        Some((edge, curve, (s.min(t), s.max(t)), closed_form))
     };
-    let (Some((ea, ca, ra)), Some((eb, cb, rb))) = (read(a.edge), read(b.edge)) else {
+    let (Some((ea, ca, ra, one)), Some((eb, cb, rb, other))) = (read(a.edge), read(b.edge)) else {
         return false;
     };
+    if !(one && other) {
+        return keeps_to_one_side(model, [ea, eb], normal);
+    }
     let Ok(meet) = curve_curve(ca, ra, cb, rb) else {
         return false;
     };
@@ -398,6 +403,53 @@ fn only_the_chords_cross(
     let near = model.tolerance().distance();
     let at_a_vertex = |p: Point3| shared.iter().any(|v| v.point().distance(&p) <= near);
     meet.overlaps.is_empty() && meet.hits.iter().all(|h| at_a_vertex(h.point))
+}
+
+/// Whether the first of two edges that share one vertex is on one side of the
+/// second all along, in the plane square to `normal`. A section that leaves a
+/// rim bending as the rim does runs on beside it so closely that their chords
+/// cross, though the two part from the vertex on.
+fn keeps_to_one_side(
+    model: &BRepModel,
+    [one, other]: [&crate::primitives::edge::Edge; 2],
+    normal: Vector3,
+) -> bool {
+    const LOOKS: usize = 256;
+    let ends = [other.start_vertex, other.end_vertex];
+    let from_start = match [one.start_vertex, one.end_vertex].map(|v| ends.contains(&v)) {
+        [true, false] => true,
+        [false, true] => false,
+        _ => return false,
+    };
+    let Some(curve) = model.curves.get(other.curve_id) else {
+        return false;
+    };
+    let tol = model.tolerance();
+    let mut sides = [false; 2];
+    for i in 1..=LOOKS {
+        // Closest together by the vertex, where the two are.
+        let f = (i as f64 / LOOKS as f64).powi(2);
+        let f = if from_start { f } else { 1.0 - f };
+        let Ok(p) = one.evaluate(f, &model.curves) else {
+            return false;
+        };
+        let Ok((at, near)) = curve.closest_point(&p, tol) else {
+            return false;
+        };
+        // Past where the other ends, it is on neither side of it.
+        let along = other.curve_to_edge_parameter(at);
+        if !(along > 0.0 && along < 1.0) {
+            continue;
+        }
+        let Ok(way) = curve.tangent_at(at) else {
+            return false;
+        };
+        let off = p - near;
+        if off.magnitude() > tol.distance() {
+            sides[usize::from(way.cross(&off).dot(&normal) > 0.0)] = true;
+        }
+    }
+    sides[0] != sides[1]
 }
 
 /// If outline segments `a` and `b` (each named by its first point) belong
@@ -737,8 +789,71 @@ fn polygon_crossings(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)] // Reason: test assertions
 mod tests {
     use super::*;
+
+    /// A flat face between an arc of radius 10 and a cubic that leave one corner together,
+    /// the cubic off the arc by `bend x^2 + 0.02 x^3`.
+    fn beside_an_arc(bend: f64) -> (BRepModel, FaceId) {
+        use crate::math::Tolerance;
+        use crate::primitives::curve::{Circle, Curve, Line, NurbsCurve, ParameterRange};
+        use crate::primitives::edge::{Edge, EdgeOrientation};
+        use crate::primitives::face::{Face, FaceOrientation};
+        use crate::primitives::r#loop::{Loop, LoopType};
+        use crate::primitives::surface::Plane;
+        const TURN: f64 = 0.1;
+        const LONG: f64 = 1.3;
+        let mut m = BRepModel::new();
+        let from = Point3::ORIGIN;
+        let on_arc = Point3::new(10.0 * TURN.sin(), 10.0 * TURN.cos() - 10.0, 0.0);
+        let second = bend - 0.05;
+        let poles = vec![
+            from,
+            Point3::new(LONG / 3.0, 0.0, 0.0),
+            Point3::new(2.0 * LONG / 3.0, second * LONG * LONG / 3.0, 0.0),
+            Point3::new(LONG, second * LONG * LONG + 0.02 * LONG.powi(3), 0.0),
+        ];
+        let on_cubic = poles[3];
+        let centre = Point3::new(0.0, -10.0, 0.0);
+        let arc = Circle::new_starting_at(centre, -Vector3::Z, 10.0, from).unwrap();
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let cubic = NurbsCurve::new(3, poles, vec![1.0; 4], knots).unwrap();
+        let near = Tolerance::default().distance();
+        let [a, b, c] = [from, on_arc, on_cubic].map(|p| m.vertices.add(p.x, p.y, p.z));
+        let curves: [(Box<dyn Curve>, [u32; 2], f64); 3] = [
+            (Box::new(arc), [a, b], TURN / std::f64::consts::TAU),
+            (Box::new(Line::new(on_arc, on_cubic)), [b, c], 1.0),
+            (Box::new(cubic), [a, c], 1.0),
+        ];
+        let mut around = Loop::new(0, LoopType::Outer);
+        for (curve, [from, to], end) in curves {
+            let curve = m.curves.add(curve);
+            let range = ParameterRange::new(0.0, end);
+            let edge =
+                Edge::new_with_tolerance(0, from, to, curve, EdgeOrientation::Forward, range, near);
+            around.add_edge(m.edges.add(edge), [from, to] != [a, c]);
+        }
+        let around = m.loops.add(around);
+        let plane = Plane::from_point_normal(Point3::ORIGIN, Vector3::Z).unwrap();
+        let plane = m.surfaces.add(Box::new(plane));
+        let face = m
+            .faces
+            .add(Face::new(0, plane, around, FaceOrientation::Forward));
+        (m, face)
+    }
+
+    /// Two edges that part from their corner as slowly as the cube of the way from it cross
+    /// in their chords alone; one that starts on the wrong side of the other crosses it.
+    #[test]
+    fn edges_that_bend_alike_at_their_corner_do_not_cross() {
+        let (m, face) = beside_an_arc(0.0);
+        let chords = planar_face_outline_closed(&m, face, JointClosing::OntoNextStart);
+        assert!(chords.self_overlaps, "their chords do not cross");
+        assert!(!planar_face_self_intersects(&m, face));
+        let (m, face) = beside_an_arc(-0.008);
+        assert!(planar_face_self_intersects(&m, face));
+    }
 
     #[test]
     fn convex_quad_is_simple() {

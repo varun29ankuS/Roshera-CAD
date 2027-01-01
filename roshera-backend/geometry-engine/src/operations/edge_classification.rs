@@ -29,10 +29,12 @@
 use crate::math::{Point3, Tolerance, Vector3};
 use crate::operations::fillet::{edge_orientation_in_face, get_face_oriented_normal};
 use crate::operations::fillet_robust::robust_face_angle;
+use crate::operations::mixed_corner::leaving;
 use crate::operations::{OperationError, OperationResult};
 use crate::primitives::edge::{EdgeId, ManifoldKind};
 use crate::primitives::face::FaceId;
 use crate::primitives::topology_builder::BRepModel;
+use crate::primitives::vertex::VertexId;
 
 /// Outcome of classifying an edge — a snapshot of the topology-derived
 /// attributes that F2-α caches on [`crate::primitives::edge::EdgeAttributes`].
@@ -230,6 +232,27 @@ pub(crate) fn classify_face_pair(
     face2_id: FaceId,
 ) -> OperationResult<EdgeClassification> {
     classify_manifold_edge(model, edge_id, face1_id, face2_id)
+}
+
+/// Whether a ball that rolls along `one` could roll on along `other`, tangent to it
+/// where they meet: both bend the same way, and they do not go back beside each other
+/// from a cusp.
+pub(super) fn runs_on(model: &BRepModel, one: EdgeId, other: EdgeId) -> bool {
+    use DihedralClass::{Concave, Convex};
+    let bends = [one, other].map(|e| classify_dihedral(model, e).ok().flatten());
+    let ends = |e: EdgeId| model.edges.get(e).map(|e| [e.start_vertex, e.end_vertex]);
+    let (Some(a), Some(b)) = (ends(one), ends(other)) else {
+        return false;
+    };
+    let opposite = |v: VertexId| {
+        let ways = [one, other].map(|e| leaving(model, e, v));
+        !matches!(ways, [Some(a), Some(b)] if a.dot(&b) > 0.0)
+    };
+    a.into_iter().any(|v| b.contains(&v) && opposite(v))
+        && !matches!(
+            bends,
+            [Some(Convex), Some(Concave)] | [Some(Concave), Some(Convex)]
+        )
 }
 
 /// Classify `edge_id` and return its typed [`DihedralClass`], or `None`
@@ -438,6 +461,20 @@ fn membership_tangent_sign(
     // In-surface direction perpendicular to the edge.
     let d_hat = n1.cross(raw_tangent).normalize().ok()?;
 
+    let surface = model
+        .faces
+        .get(face1_id)
+        .and_then(|f| model.surfaces.get(f.surface_id))?;
+    // A cylinder's or cone's nearest point stops at its ends: from past the end
+    // of a wall lower than the step it comes back to the rim, and rounding said
+    // which side that is on. The top of a disc 0.7 mm high read as concave.
+    let on_face = |p: &Point3, eps: f64| {
+        surface
+            .closest_point(p, model.tolerance())
+            .and_then(|(u, v)| surface.point_at(u, v))
+            .is_ok_and(|q| q.distance(p) <= 0.5 * eps)
+            && crate::queries::lmd::footpoint_in_face(model, face1_id, p)
+    };
     let scale = edge_probe_scale(model, edge_id);
     if scale > 0.0 {
         // Progressive step fractions of the edge's local size. Small enough to
@@ -447,8 +484,8 @@ fn membership_tangent_sign(
             let eps = scale * frac;
             let p_plus = *midpoint + d_hat * eps;
             let p_minus = *midpoint - d_hat * eps;
-            let inside_plus = crate::queries::lmd::footpoint_in_face(model, face1_id, &p_plus);
-            let inside_minus = crate::queries::lmd::footpoint_in_face(model, face1_id, &p_minus);
+            let inside_plus = on_face(&p_plus, eps);
+            let inside_minus = on_face(&p_minus, eps);
             // `into_face = +d̂` ⇒ s = sign(d · into_face) = +1; `−d̂` ⇒ −1.
             if inside_plus && !inside_minus {
                 return Some(1.0);
@@ -714,6 +751,82 @@ mod tests {
     use super::*;
     use crate::primitives::edge::ManifoldKind;
     use crate::primitives::topology_builder::{BRepModel, TopologyBuilder};
+
+    /// A block with half of another hung over its front: along one line the front meets
+    /// the top in a raised edge and then the other's underside in a hollow one. A ball
+    /// on the one is no ball on the other, though they run on in line.
+    #[test]
+    fn a_raised_edge_does_not_run_on_into_a_hollow_one() {
+        use crate::math::Point3;
+        use crate::operations::boolean::{BooleanOp, BooleanOptions};
+        let mut m = BRepModel::new();
+        let mut block = |from: [f64; 3], to: [f64; 3]| {
+            let at = Point3::new(
+                0.5 * (from[0] + to[0]),
+                0.5 * (from[1] + to[1]),
+                0.5 * (from[2] + to[2]),
+            );
+            let size = [0, 1, 2].map(|i| to[i] - from[i]);
+            let mut b = TopologyBuilder::new(&mut m);
+            match b.create_box_3d(size[0], size[1], size[2]) {
+                Ok(crate::primitives::topology_builder::GeometryId::Solid(s)) => (s, at),
+                other => panic!("no box: {other:?}"),
+            }
+        };
+        let (low, low_at) = block([0.0, 0.0, -8.0], [20.0, 10.0, 0.0]);
+        let (high, high_at) = block([10.0, -5.0, 0.0], [20.0, 10.0, 6.0]);
+        for (s, at) in [(low, low_at), (high, high_at)] {
+            let by = crate::math::Matrix4::from_translation(&(at - Point3::ORIGIN));
+            crate::operations::transform::transform_solid(&mut m, s, by, Default::default())
+                .expect("moved");
+        }
+        let options = BooleanOptions::default();
+        let s = crate::operations::boolean_general::boolean(
+            &mut m,
+            low,
+            high,
+            BooleanOp::Union,
+            options,
+        )
+        .expect("joined");
+        assert!(m.solids.get(s).is_some());
+        let along: Vec<(EdgeId, bool)> = m
+            .edges
+            .iter()
+            .filter(|&(e, _)| find_adjacent_faces(&m, e).len() == 2)
+            .filter_map(|(e, edge)| {
+                let p = [0.0, 1.0].map(|t| edge.evaluate(t, &m.curves).expect("a place"));
+                let on = p.iter().all(|p| p.y.abs() < 1e-6 && p.z.abs() < 1e-6);
+                on.then_some((e, p[0].x + p[1].x < 20.0 + 1e-6))
+            })
+            .collect();
+        assert_eq!(along.len(), 2, "{along:?}");
+        let bends = |first: bool| {
+            let e = along.iter().find(|(_, f)| *f == first).map(|(e, _)| *e);
+            let e = e.expect("an edge");
+            (e, classify_dihedral(&m, e).expect("a class"))
+        };
+        let ((a, one), (b, other)) = (bends(true), bends(false));
+        assert_eq!(one, Some(DihedralClass::Convex));
+        assert_eq!(other, Some(DihedralClass::Concave));
+        assert!(!runs_on(&m, a, b));
+        assert!(!runs_on(&m, b, a));
+
+        // A tangent fillet stops there; one recorded before it did takes both, as then.
+        use crate::operations::fillet::{run_of, FilletOptions, PropagationMode};
+        use crate::operations::mixed_corner::MixedCornerShape;
+        let run = |mixed_corner| {
+            let options = FilletOptions {
+                propagation: PropagationMode::Tangent,
+                mixed_corner,
+                ..Default::default()
+            };
+            run_of(&m, vec![a], &options).expect("a run")
+        };
+        assert_eq!(run(MixedCornerShape::default()), [a]);
+        let older = run(MixedCornerShape::Refuse);
+        assert!(older.len() == 2 && older.contains(&b), "{older:?}");
+    }
 
     /// Build a unit-box solid via the same `TopologyBuilder::create_box_3d`
     /// path used by `fillet_chamfer_dihedral_matrix.rs`. Keeps F2-α's

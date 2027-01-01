@@ -204,7 +204,9 @@ fn what_cannot_be_set_back_is_refused() {
         made.map(|_| ()).map_err(|e| e.to_string())
     };
     assert!(attempt(1.0, 0.9, W, 3).unwrap_err().contains("radius"));
-    assert!(attempt(1.0, 2.0, W, 1).unwrap_err().contains("three"));
+    // One edge has no corner to be set back from; two have one that is not made.
+    assert_eq!(attempt(1.0, 2.0, W, 1), Ok(()));
+    assert!(attempt(1.0, 2.0, W, 2).unwrap_err().contains("three"));
     let why = attempt(1.0, 5.0, [12.0, 12.0, 4.0], 3).unwrap_err();
     assert_eq!(largest_named(&why), 4.0, "{why}");
     assert_eq!(attempt(1.0, 3.99, [12.0, 12.0, 4.0], 3), Ok(()));

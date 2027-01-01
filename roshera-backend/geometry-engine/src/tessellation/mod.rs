@@ -9,6 +9,7 @@ pub(crate) mod curved_cdt;
 pub mod edge_cache;
 mod even_facets;
 pub mod mesh;
+mod near_samples;
 mod sphere_band;
 pub(crate) mod sphere_trim;
 pub mod surface;

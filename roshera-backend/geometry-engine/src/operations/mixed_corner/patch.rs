@@ -42,6 +42,10 @@ pub(in crate::operations) struct Trig {
 }
 
 impl Trig {
+    pub(in crate::operations) fn at(&self, t: f64) -> Vector3 {
+        self.mid + self.x * t.cos() + self.y * t.sin()
+    }
+
     /// Its three homogeneous control points over the arc.
     fn net(&self, arc: &ArcBasis) -> [Vector3; 3] {
         [0, 1, 2].map(|i| self.mid * arc.w[i] + self.x * arc.c[i] + self.y * arc.s[i])
@@ -94,6 +98,11 @@ impl ArcBasis {
             w: [1.0, (0.5 * (to - from)).cos(), 1.0],
         }
     }
+
+    /// The cosine, the sine and the denominator.
+    pub(super) fn columns(&self) -> [&[f64; 3]; 3] {
+        [&self.c, &self.s, &self.w]
+    }
 }
 
 fn knots(degree: usize) -> Vec<f64> {
@@ -113,7 +122,7 @@ pub(super) fn spline(
 }
 
 /// Product of two polynomials in Bernstein form.
-fn times<T>(a: &[f64], b: &[T], zero: T) -> Vec<T>
+pub(super) fn times<T>(a: &[f64], b: &[T], zero: T) -> Vec<T>
 where
     T: Copy + std::ops::Mul<f64, Output = T> + std::ops::Add<Output = T>,
 {
@@ -140,7 +149,7 @@ fn dot(a: &[Vector3; 3], b: &[Vector3; 3]) -> Vec<f64> {
 /// centre curve, for the contact with `a`, the middle, the contact with `b`.
 type Columns = [(Vec<Vector3>, Vec<f64>); 3];
 
-fn surface(columns: &Columns, at: Vector3) -> Result<GeneralNurbsSurface, Unmade> {
+pub(super) fn surface(columns: &Columns, at: Vector3) -> Result<GeneralNurbsSurface, Unmade> {
     let degree = columns[0].1.len() - 1;
     let mut points = Vec::with_capacity(degree + 1);
     let mut weights = Vec::with_capacity(degree + 1);
@@ -220,10 +229,28 @@ fn exact(rig: &Rig, s: &Stretch, centre: Trig, at: Vector3) -> Result<Patch, Unm
         });
     }
 
+    let (columns, _) = pipe_columns(centre, [na, nb], ball, &arc, None);
+    Ok(Patch {
+        surface: Box::new(surface(&columns, at)?),
+        on_a,
+        on_b,
+        miss: None,
+    })
+}
+
+/// The patch over one arc of a ball about `centre`, `na` and `nb` the ways to its two
+/// contacts, and what evens out its columns, unless that is given.
+fn pipe_columns(
+    centre: Trig,
+    [na, nb]: [Trig; 2],
+    ball: f64,
+    arc: &ArcBasis,
+    evened: Option<f64>,
+) -> (Columns, f64) {
     // With c = na.nb, a quarter-turn-or-less arc from na to nb has weights
     // 1 : (1+c)/2 : (1+c)/2 and middle point centre + ball (na+nb)/(1+c), all
     // rational in the arc parameter. Everything is multiplied by w^3.
-    let (cn, an, bn) = (centre.net(&arc), na.net(&arc), nb.net(&arc));
+    let (cn, an, bn) = (centre.net(arc), na.net(arc), nb.net(arc));
     let w2 = times(&arc.w, &arc.w, 0.0);
     let w3 = times(&arc.w, &w2, 0.0);
     let q: Vec<f64> = dot(&an, &bn)
@@ -235,7 +262,7 @@ fn exact(rig: &Rig, s: &Stretch, centre: Trig, at: Vector3) -> Result<Patch, Unm
     let zero = Vector3::ZERO;
     let sum = |a: &[Vector3; 3], b: &[Vector3; 3], k: f64| [0, 1, 2].map(|i| a[i] + b[i] * k);
     // A constant factor per column moves no point; it evens out the spacing.
-    let even = even(q[2] / w2[2]);
+    let even = evened.unwrap_or_else(|| even(q[2] / w2[2]));
     let scale = |v: Vec<f64>, k: f64| v.into_iter().map(|x| x * k).collect::<Vec<_>>();
     let move_by = |v: Vec<Vector3>, k: f64| v.into_iter().map(|x| x * k).collect::<Vec<_>>();
     let middle: Vec<Vector3> = times(&q, &cn, zero)
@@ -251,12 +278,83 @@ fn exact(rig: &Rig, s: &Stretch, centre: Trig, at: Vector3) -> Result<Patch, Unm
             scale(qw, even * even),
         ),
     ];
-    Ok(Patch {
-        surface: Box::new(surface(&columns, at)?),
-        on_a,
-        on_b,
-        miss: None,
-    })
+    (columns, even)
+}
+
+/// A round's surface and its two borders.
+pub(in crate::operations) type Pipe = (Box<dyn Surface>, Box<dyn Curve>, Box<dyn Curve>);
+
+/// What a ball leaves whose centre goes along `centre` between two angles, however far
+/// apart, `toward` the ways to its two contacts: one surface of as many arcs as that
+/// takes, and the contacts' own curves.
+pub(in crate::operations) fn pipe(
+    centre: Trig,
+    toward: [Trig; 2],
+    ball: f64,
+    [from, to]: [f64; 2],
+) -> Result<Pipe, Unmade> {
+    /// The furthest one arc goes.
+    const FAR: f64 = std::f64::consts::FRAC_PI_2;
+    let arcs = ((to - from).abs() / FAR - 1e-9).ceil().max(1.0) as usize;
+    let angle = |k: usize| from + (to - from) * k as f64 / arcs as f64;
+    let mut joined: Columns = std::array::from_fn(|_| (Vec::new(), Vec::new()));
+    let mut borders = [0, 1].map(|_| (Vec::new(), Vec::new()));
+    let contact = toward.map(|n| Trig {
+        mid: centre.mid + n.mid * ball,
+        x: centre.x + n.x * ball,
+        y: centre.y + n.y * ball,
+    });
+    let mut evened = None;
+    for k in 0..arcs {
+        let arc = ArcBasis::new(angle(k), angle(k + 1));
+        let (columns, even) = pipe_columns(centre, toward, ball, &arc, evened);
+        evened = Some(even);
+        // Each arc starts where the last one ended.
+        let new = usize::from(k > 0);
+        for (all, column) in joined.iter_mut().zip(columns) {
+            all.0.extend(column.0.into_iter().skip(new));
+            all.1.extend(column.1.into_iter().skip(new));
+        }
+        for ((points, weights), c) in borders.iter_mut().zip(&contact) {
+            let net = c.net(&arc);
+            points.extend((new..3).map(|i| Point3::from(net[i] * (1.0 / arc.w[i]))));
+            weights.extend(arc.w.into_iter().skip(new));
+        }
+    }
+    let stops = |degree: usize| {
+        let inner = (1..arcs).flat_map(|k| vec![k as f64 / arcs as f64; degree]);
+        let mut knots = vec![0.0; degree + 1];
+        knots.extend(inner);
+        knots.extend(vec![1.0; degree + 1]);
+        knots
+    };
+    let failed = |what: &str| Unmade::new(format!("a round's surface: {what}"));
+    if joined.iter().any(|c| c.1.iter().any(|&w| w <= 0.0)) {
+        return Err(failed("it turns too far between its two faces"));
+    }
+    let row = |i: usize| {
+        joined
+            .iter()
+            .map(move |c| (c.0[i] * (1.0 / c.1[i]), c.1[i]))
+    };
+    let rows = joined[0].1.len();
+    let points = (0..rows)
+        .map(|i| row(i).map(|(p, _)| p).collect())
+        .collect();
+    let weights = (0..rows)
+        .map(|i| row(i).map(|(_, w)| w).collect())
+        .collect();
+    let nurbs = NurbsSurface::new(points, weights, stops(6), knots(2), 6, 2);
+    let nurbs = nurbs.map_err(|e| failed(e))?;
+    let [a, b] = borders.map(|(points, weights)| {
+        let curve = NurbsCurve::new(2, points, weights, stops(2));
+        curve.map(|c| Box::new(c) as Box<dyn Curve>)
+    });
+    Ok((
+        Box::new(GeneralNurbsSurface { nurbs }),
+        a.map_err(|e| failed(&e.to_string()))?,
+        b.map_err(|e| failed(&e.to_string()))?,
+    ))
 }
 
 fn even(half_one_plus_cos: f64) -> f64 {

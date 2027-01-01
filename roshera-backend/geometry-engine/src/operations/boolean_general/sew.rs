@@ -384,6 +384,54 @@ fn torus(f: &KeptFace) -> bool {
     matches!(f.surface, AnalyticSurface::Torus { .. })
 }
 
+/// Whether two faces lie on one torus, of one operand or of two, facing one way.
+fn same_torus(x: &KeptFace, y: &KeptFace) -> bool {
+    let (
+        AnalyticSurface::Torus {
+            frame: a,
+            major,
+            minor,
+        },
+        AnalyticSurface::Torus {
+            frame: b,
+            major: other_major,
+            minor: other_minor,
+        },
+    ) = (x.surface, y.surface)
+    else {
+        return false;
+    };
+    x.reversed == y.reversed
+        && (a.origin - b.origin).magnitude() <= tol::LINEAR
+        && a.z.cross(&b.z).magnitude() * (major + minor) <= tol::LINEAR
+        && (major - other_major).abs() <= tol::LINEAR
+        && (minor - other_minor).abs() <= tol::LINEAR
+}
+
+/// Whether no piece of `f` comes to the meridian the torus chart `chart` is cut
+/// along, or goes over it.
+fn clear_of_the_cut(chart: &Chart, f: &KeptFace, sel: &Selected) -> bool {
+    const HALF: f64 = std::f64::consts::PI;
+    let off = |p: Point3| {
+        let (up, _) = chart.torus_angles(p)?;
+        let near = tol::ANGULAR.sqrt();
+        (up > near && up < 2.0 * HALF - near).then_some(up)
+    };
+    f.loops.iter().flatten().all(|h| {
+        let ends = [h.from, h.to].map(|v| off(sel.points[v]));
+        let ([Some(from), Some(to)], Some(mid)) = (ends, off(sel.shapes[h.piece].mid())) else {
+            return false;
+        };
+        (from - mid).abs() < HALF && (to - mid).abs() < HALF && (to - from).abs() < HALF
+    })
+}
+
+/// Whether a face of these loops comes to one of its vertices more than once.
+fn touches_itself(loops: &[Vec<Half>]) -> bool {
+    let mut met = std::collections::BTreeSet::new();
+    !loops.iter().flatten().all(|h| met.insert(h.from))
+}
+
 /// Faces on one surface merged: faces on one surface, facing one way, that
 /// share a piece only they use, become one face whose loops are traced
 /// again from what is left when each such piece's two uses cancel. A face
@@ -400,20 +448,14 @@ fn merge_same_surface(faces: Vec<KeptFace>, sel: &Selected) -> Result<Vec<KeptFa
             continue;
         }
         let (f, g) = (us[0].0, us[1].0);
-        // A torus face is traced in a chart cut along a meridian, where a
-        // vertex on the cut is two nodes: its loops, read back with the
-        // vertices' own ids, are not traced again, and regions either side
-        // of the cut stay two faces sharing the cut's pieces.
-        // Nor is a face taken whole, which has no chart.
-        if [f, g]
-            .iter()
-            .any(|&k| torus(&faces[k]) || faces[k].whole.is_some())
-        {
+        // A face taken whole has no chart to be traced again in.
+        if [f, g].iter().any(|&k| faces[k].whole.is_some()) {
             continue;
         }
+        let rings = torus(&faces[f]) || torus(&faces[g]);
         if f == g {
-            again[f] = true;
-        } else if same_surface(&faces, sel, f, g) {
+            again[f] = !rings;
+        } else if same_surface(&faces, sel, f, g) || rings && same_torus(&faces[f], &faces[g]) {
             join(&mut parent, f, g);
             if faces[f].from == faces[g].from {
                 join(&mut piece_of, f, g);
@@ -432,6 +474,15 @@ fn merge_same_surface(faces: Vec<KeptFace>, sel: &Selected) -> Result<Vec<KeptFa
             continue;
         }
         let base = &faces[group[0]];
+        // A torus face is traced in a chart cut along a meridian, where a
+        // vertex on the cut is two nodes: its loops, read back with the
+        // vertices' own ids, are not traced again, and regions either side
+        // of the cut stay two faces sharing the cut's pieces.
+        let clear = |&f: &usize| clear_of_the_cut(&base.chart, &faces[f], sel);
+        if torus(base) && !group.iter().all(clear) {
+            out.extend(group.iter().map(|&f| faces[f].clone()));
+            continue;
+        }
         let mut hs: Vec<Half> = group
             .iter()
             .flat_map(|&f| faces[f].loops.iter().flatten().copied())
@@ -467,6 +518,12 @@ fn merge_same_surface(faces: Vec<KeptFace>, sel: &Selected) -> Result<Vec<KeptFa
             arrange::trace_on(&geo(base, sel), hs, Vec::new(), sphere).map_err(|e| {
                 GeneralBooleanError::Sew(format!("merging faces on one surface: {}", e.what()))
             })?;
+        // Where a plane touches the inside of the tube, two pieces of it make a face that
+        // touches itself there: they stay the two they were, each with a plain outline.
+        if torus(base) && regions.iter().any(|loops| touches_itself(loops)) {
+            out.extend(group.iter().map(|&f| faces[f].clone()));
+            continue;
+        }
         let whole = regions.len() == 1;
         for (ri, loops) in regions.into_iter().enumerate() {
             // Its members: the whole group, or those bounding this region

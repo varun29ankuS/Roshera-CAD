@@ -22,7 +22,8 @@
 //!
 //! - `LINE`-backed edge: build a fresh `math::Line` segment from
 //!   `start_vertex` position to `end_vertex` position; parameter
-//!   range `[0, 1]`. `same_sense` becomes the edge's [`EdgeOrientation`].
+//!   range `[0, 1]`. An [`EdgeOrientation`] of `Backward` is for a free-form
+//!   curve with `same_sense = .F.`: every other is built the way the edge goes.
 //! - `CIRCLE`-backed edge:
 //!   - If `start_vertex == end_vertex` (seam circle on a cylinder),
 //!     allocate a full `math::Circle`; parameter range `[0, 1]`.
@@ -328,6 +329,10 @@ impl EntityHandler for EdgeCurveHandler {
         // micrometres built as the full circles they lie on).
         let closed = start_vid == end_vid || start_pos == end_pos;
         let mut edge_param_range = ParameterRange::unit();
+        // A line, circle or conic is built anew for the edge, from its start vertex to its
+        // end, whichever way the file's curve runs: the edge goes along it. Only the file's
+        // own free-form curve is taken as it is, and may run against the edge.
+        let mut orientation = EdgeOrientation::Forward;
         let curve_box: Box<dyn Curve> =
             if let Some(line_geom) = ctx.caches.step_lines.get(&geom_ref).copied() {
                 build_line_curve(line_geom, start_pos, end_pos)
@@ -386,6 +391,9 @@ impl EntityHandler for EdgeCurveHandler {
                 // independent curve instance and preserve its native domain.
                 match ctx.model.curves.get(curve_id) {
                     Some(c) => {
+                        if !same_sense {
+                            orientation = EdgeOrientation::Backward;
+                        }
                         edge_param_range =
                             match span_between_vertices(c, start_pos, end_pos, same_sense) {
                                 Ok(span) => {
@@ -460,10 +468,14 @@ impl EntityHandler for EdgeCurveHandler {
         // perfectly coincident points; we record any deviation. Evaluate
         // at the curve's actual domain endpoints (unit range for the
         // per-edge Line/Arc, native range for a cloned NURBS curve).
+        let (first, last) = match orientation {
+            EdgeOrientation::Forward => (start_pos, end_pos),
+            EdgeOrientation::Backward => (end_pos, start_pos),
+        };
         if let Ok(cp) = curve_box.evaluate(edge_param_range.start) {
             check_edge_vertex_snap(
                 [cp.position.x, cp.position.y, cp.position.z],
-                start_pos,
+                first,
                 ctx.default_tolerance,
                 names::EDGE_CURVE,
                 instance,
@@ -473,7 +485,7 @@ impl EntityHandler for EdgeCurveHandler {
         if let Ok(cp) = curve_box.evaluate(edge_param_range.end) {
             check_edge_vertex_snap(
                 [cp.position.x, cp.position.y, cp.position.z],
-                end_pos,
+                last,
                 ctx.default_tolerance,
                 names::EDGE_CURVE,
                 instance,
@@ -482,11 +494,6 @@ impl EntityHandler for EdgeCurveHandler {
         }
 
         let curve_id = ctx.model.curves.add(curve_box);
-        let orientation = if same_sense {
-            EdgeOrientation::Forward
-        } else {
-            EdgeOrientation::Backward
-        };
         let tol = ctx.default_tolerance;
         let edge = Edge::new(
             0,
@@ -2029,7 +2036,7 @@ mod tests {
         let ex = parse_step(&src, "test").expect("parse");
         let reg = EntityRegistry::build(&ex);
         let mut dispatch = EntityDispatch::new();
-        super::super::register(&mut dispatch);
+        crate::formats::step::handlers::register_all(&mut dispatch);
         let mut model = BRepModel::new();
         let mut report = ImportReport::new();
         let mut ctx = ImportContext::new(&mut model, &mut report);
@@ -2194,19 +2201,59 @@ mod tests {
         assert_eq!(edge.orientation, EdgeOrientation::Forward);
     }
 
+    /// However the file's curve runs, the edge goes from its start vertex to its end, and by
+    /// the way the file says: the middle of each is told.
     #[test]
-    fn edge_curve_reverse_sense_yields_backward_orientation() {
-        let (model, _r, c) = run("#1=CARTESIAN_POINT('',(0.,0.,0.));\
-             #2=CARTESIAN_POINT('',(1.,0.,0.));\
+    fn an_edge_written_against_its_curve_goes_from_its_start_to_its_end() {
+        let points = "#1=CARTESIAN_POINT('',(2.,0.,0.));\
+             #2=CARTESIAN_POINT('',(0.,2.,0.));\
              #11=VERTEX_POINT('',#1);\
              #12=VERTEX_POINT('',#2);\
+             #20=CARTESIAN_POINT('',(0.,0.,0.));\
              #21=DIRECTION('',(1.,0.,0.));\
-             #31=VECTOR('',#21,1.);\
-             #41=LINE('',#1,#31);\
-             #51=EDGE_CURVE('',#11,#12,#41,.F.);");
-        let eid = c.edges.get(&51).unwrap();
-        let edge = model.edges.get(*eid).unwrap();
-        assert_eq!(edge.orientation, EdgeOrientation::Backward);
+             #22=DIRECTION('',(0.,0.,1.));\
+             #23=AXIS2_PLACEMENT_3D('',#20,#22,#21);\
+             #24=DIRECTION('',(1.,-1.,0.));\
+             #25=VECTOR('',#24,1.);\
+             #26=CARTESIAN_POINT('',(1.,0.5,0.));";
+        let r = 2.0_f64.sqrt();
+        let curves = [
+            ("LINE('',#1,#25)", [1.0, 1.0], EdgeOrientation::Forward),
+            ("CIRCLE('',#23,2.)", [-r, -r], EdgeOrientation::Forward),
+            ("ELLIPSE('',#23,2.,2.)", [-r, -r], EdgeOrientation::Forward),
+            (
+                "B_SPLINE_CURVE_WITH_KNOTS('',2,(#2,#26,#1),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.)",
+                [1.0, 0.75],
+                EdgeOrientation::Backward,
+            ),
+        ];
+        for (curve, middle, way) in curves {
+            let (model, report, c) = run(&format!(
+                "{points}#41={curve};#51=EDGE_CURVE('',#11,#12,#41,.F.);"
+            ));
+            let edge = c.edges.get(&51).and_then(|&e| model.edges.get(e));
+            let edge = edge.unwrap_or_else(|| panic!("{curve}: {:?}", report.warnings));
+            assert_eq!(edge.orientation, way, "{curve}");
+            for (t, x, y) in [
+                (0.0, 2.0, 0.0),
+                (0.5, middle[0], middle[1]),
+                (1.0, 0.0, 2.0),
+            ] {
+                let p = edge.evaluate(t, &model.curves).unwrap();
+                let off = (p.x - x).hypot(p.y - y);
+                assert!(off < 1e-12, "{curve} at {t}: {p:?}");
+            }
+            assert!(report.healings.is_empty(), "{curve}: {:?}", report.healings);
+        }
+        // Closed on one vertex: a quarter of the way round, the other way about.
+        for curve in ["CIRCLE('',#23,2.)", "ELLIPSE('',#23,2.,2.)"] {
+            let (model, _, c) = run(&format!(
+                "{points}#41={curve};#51=EDGE_CURVE('',#11,#11,#41,.F.);"
+            ));
+            let edge = c.edges.get(&51).and_then(|&e| model.edges.get(e)).unwrap();
+            let p = edge.evaluate(0.25, &model.curves).unwrap();
+            assert!(p.x.hypot(p.y + 2.0) < 1e-12, "{curve}: {p:?}");
+        }
     }
 
     #[test]

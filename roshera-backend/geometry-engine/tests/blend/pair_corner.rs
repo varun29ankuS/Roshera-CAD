@@ -620,6 +620,7 @@ fn the_event_says_that_corners_are_joined() {
     let e = chamfer_edges(&mut m, s, edges.clone(), old.clone()).unwrap_err();
     assert!(matches!(e, OperationError::NotImplemented(_)), "{e}");
     let was = FilletOptions {
+        ride_rims: false,
         ..options(FilletType::Constant(1.0), MixedCornerShape::Refuse)
     };
     let e = fillet_edges(&mut m, s, edges.clone(), was).unwrap_err();

@@ -13,6 +13,7 @@
 //! Matches the numerical-kernel pattern used in nurbs.rs.
 #![allow(clippy::indexing_slicing)]
 
+use super::boolean_general::own_crossing::own_crossing;
 use super::deep_clone::deep_clone_faces;
 use super::delete::EntityType;
 use super::face_move::{cut_or_join, face_move, FaceMove};
@@ -27,7 +28,7 @@ use crate::primitives::{
     r#loop::Loop,
     shell::{Shell, ShellType},
     solid::{Solid, SolidId},
-    surface::{Cylinder, Surface},
+    surface::{Cone, Cylinder, Surface},
     topology_builder::BRepModel,
     vertex::VertexId,
 };
@@ -53,13 +54,41 @@ struct ExtrusionLoopTopology {
     top_edges: Vec<EdgeId>,
 }
 
+/// Where the base goes: carried by `shift`, after it is drawn `scale.1` times
+/// its size about the point `scale.0`, where it is.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Rise {
+    pub shift: Vector3,
+    pub scale: Option<(Point3, f64)>,
+}
+
+impl Rise {
+    fn straight(direction: Vector3, distance: f64) -> Self {
+        Rise {
+            shift: direction * distance,
+            scale: None,
+        }
+    }
+
+    fn point(&self, p: Point3) -> Point3 {
+        let drawn = self.scale.map_or(p, |(about, s)| about + (p - about) * s);
+        drawn + self.shift
+    }
+
+    fn matrix(&self) -> Matrix4 {
+        let shift = Matrix4::from_translation(&self.shift);
+        self.scale.map_or(shift, |(about, s)| {
+            shift * Matrix4::scale_about_point(about, Vector3::new(s, s, s))
+        })
+    }
+}
+
 /// Build the bottom→top vertex map, the per-corner vertical edges, and
 /// the per-bottom-edge translated top edges in one pass over the loop.
 fn build_extrusion_loop_topology(
     model: &mut BRepModel,
     base_loop: &Loop,
-    direction: Vector3,
-    distance: f64,
+    rise: &Rise,
 ) -> OperationResult<ExtrusionLoopTopology> {
     // Snapshot every bottom edge up-front so we can mutate the model
     // while still walking the loop.
@@ -76,7 +105,6 @@ fn build_extrusion_loop_topology(
         .collect::<OperationResult<Vec<_>>>()?;
 
     // 1. One translated top vertex per unique bottom vertex.
-    let translation = direction * distance;
     let mut top_vertex: HashMap<VertexId, VertexId> = HashMap::new();
     for edge in &snapshot {
         for &bv in &[edge.start_vertex, edge.end_vertex] {
@@ -87,7 +115,7 @@ fn build_extrusion_loop_topology(
                 .vertices
                 .get(bv)
                 .ok_or_else(|| OperationError::InvalidGeometry("Vertex not found".to_string()))?;
-            let pos = Point3::from(v.position) + translation;
+            let pos = rise.point(Point3::from(v.position));
             let tv = model.vertices.add(pos.x, pos.y, pos.z);
             top_vertex.insert(bv, tv);
         }
@@ -110,14 +138,14 @@ fn build_extrusion_loop_topology(
 
     // 3. One translated top edge per bottom edge, reusing the shared
     //    top vertices computed above.
-    let translation_matrix = Matrix4::from_translation(&translation);
+    let placed = rise.matrix();
     let mut top_edges: Vec<EdgeId> = Vec::with_capacity(snapshot.len());
     for edge in &snapshot {
         let curve = model
             .curves
             .get(edge.curve_id)
             .ok_or_else(|| OperationError::InvalidGeometry("Curve not found".to_string()))?;
-        let translated_curve = curve.transform(&translation_matrix);
+        let translated_curve = curve.transform(&placed);
         let new_curve_id = model.curves.add(translated_curve);
 
         let top_start = *top_vertex.get(&edge.start_vertex).ok_or_else(|| {
@@ -358,14 +386,13 @@ fn create_top_face_shared(
     topology: &ExtrusionLoopTopology,
     inner_specs: &[(Loop, ExtrusionLoopTopology)],
     direction: Vector3,
-    distance: f64,
+    rise: &Rise,
 ) -> OperationResult<FaceId> {
     let original_surface = model
         .surfaces
         .get(base_face.surface_id)
         .ok_or_else(|| OperationError::InvalidGeometry("Surface not found".to_string()))?;
-    let translated_surface =
-        original_surface.transform(&Matrix4::from_translation(&(direction * distance)));
+    let translated_surface = original_surface.transform(&Matrix4::from_translation(&rise.shift));
     // Pick the orientation that lifts the (possibly winding-dependent)
     // surface normal to +direction — the outward direction for the top
     // cap. Computed before the surface is moved into the store so we
@@ -814,8 +841,8 @@ fn create_unified_extrusion(
         .ok_or_else(|| OperationError::InvalidGeometry("Loop not found".to_string()))?
         .clone();
 
-    let outer_topology =
-        build_extrusion_loop_topology(model, &outer_base_loop, direction, distance)?;
+    let rise = Rise::straight(direction, distance);
+    let outer_topology = build_extrusion_loop_topology(model, &outer_base_loop, &rise)?;
 
     build_loop_side_faces(model, &outer_base_loop, &outer_topology, &mut unified_faces)?;
 
@@ -828,8 +855,7 @@ fn create_unified_extrusion(
             .get(inner_loop_id)
             .ok_or_else(|| OperationError::InvalidGeometry("Inner loop not found".to_string()))?
             .clone();
-        let inner_topology =
-            build_extrusion_loop_topology(model, &inner_loop, direction, distance)?;
+        let inner_topology = build_extrusion_loop_topology(model, &inner_loop, &rise)?;
         build_loop_side_faces(model, &inner_loop, &inner_topology, &mut unified_faces)?;
         inner_specs.push((inner_loop, inner_topology));
     }
@@ -843,7 +869,7 @@ fn create_unified_extrusion(
             &outer_topology,
             &inner_specs,
             direction,
-            distance,
+            &rise,
         )?;
         unified_faces.push(top_face);
     }
@@ -924,6 +950,20 @@ pub(super) fn create_fresh_extrusion(
     distance: f64,
     cap_ends: bool,
 ) -> OperationResult<SolidId> {
+    let rise = Rise::straight(direction, distance);
+    create_risen(model, base_face, base_face_id, direction, &rise, cap_ends)
+}
+
+/// [`create_fresh_extrusion`] with its far end drawn where `rise` says: each
+/// wall runs straight from an edge of the base to that edge's own copy.
+pub(super) fn create_risen(
+    model: &mut BRepModel,
+    base_face: &Face,
+    base_face_id: FaceId,
+    direction: Vector3,
+    rise: &Rise,
+    cap_ends: bool,
+) -> OperationResult<SolidId> {
     // Reject malformed input up front: every inner loop must lie inside
     // the outer loop, otherwise the extruded shell would be degenerate
     // (e.g. side faces crossing each other in 3D).
@@ -966,8 +1006,7 @@ pub(super) fn create_fresh_extrusion(
         .ok_or_else(|| OperationError::InvalidGeometry("Loop not found".to_string()))?
         .clone();
 
-    let outer_topology =
-        build_extrusion_loop_topology(model, &outer_base_loop, direction, distance)?;
+    let outer_topology = build_extrusion_loop_topology(model, &outer_base_loop, rise)?;
 
     build_loop_side_faces(model, &outer_base_loop, &outer_topology, &mut unified_faces)?;
 
@@ -984,8 +1023,7 @@ pub(super) fn create_fresh_extrusion(
             .get(inner_loop_id)
             .ok_or_else(|| OperationError::InvalidGeometry("Inner loop not found".to_string()))?
             .clone();
-        let inner_topology =
-            build_extrusion_loop_topology(model, &inner_loop, direction, distance)?;
+        let inner_topology = build_extrusion_loop_topology(model, &inner_loop, rise)?;
         build_loop_side_faces(model, &inner_loop, &inner_topology, &mut unified_faces)?;
         inner_specs.push((inner_loop, inner_topology));
     }
@@ -999,7 +1037,7 @@ pub(super) fn create_fresh_extrusion(
             &outer_topology,
             &inner_specs,
             direction,
-            distance,
+            rise,
         )?;
         unified_faces.push(top_face);
     }
@@ -1913,6 +1951,10 @@ fn create_ruled_surface(
                 top_edge, top_range.start, top_range.end, e
             ))
         })?;
+    // Coaxial arcs of two sizes: only a copy drawn to scale is one.
+    if let Some(cone) = try_build_cone(&*bottom_curve, &*top_curve) {
+        return Ok(Box::new(cone));
+    }
     // An edge over part of an arc: its wall is the cylinder's own strip.
     if let Some(cyl) = try_build_cylinder_from_arcs(&*bottom_curve, &*top_curve) {
         return Ok(Box::new(cyl));
@@ -2135,6 +2177,58 @@ fn try_build_cylinder_from_arcs(
     Some(cyl)
 }
 
+/// The cone between two arcs, or two whole circles, about one axis, of one
+/// sweep and two sizes; `None` for any other two. Its axis runs from the apex
+/// to the larger, and its seam and angles are laid as
+/// [`try_build_cylinder_from_arcs`] lays a cylinder's: from the end of the arc
+/// it turns up from, over the arc's own span.
+fn try_build_cone(bottom: &dyn Curve, top: &dyn Curve) -> Option<Cone> {
+    fn arc(c: &dyn Curve) -> Option<&Arc> {
+        let any = c.as_any();
+        any.downcast_ref::<Arc>()
+            .or_else(|| any.downcast_ref::<Circle>().map(Circle::arc))
+    }
+    let (b, t) = (arc(bottom)?, arc(top)?);
+    let same = |a: f64, b: f64| (a - b).abs() <= 1e-9;
+    if same(b.radius, t.radius)
+        || !same(b.sweep_angle, t.sweep_angle)
+        || !same(b.start_angle, t.start_angle)
+    {
+        return None;
+    }
+    let one_way = |a: &Vector3, b: &Vector3| Some(a.normalize().ok()?.dot(&b.normalize().ok()?));
+    if one_way(&b.normal, &t.normal)? < 1.0 - 1e-9 || one_way(&b.x_axis, &t.x_axis)? < 1.0 - 1e-9 {
+        return None;
+    }
+    let (large, small) = if b.radius > t.radius { (b, t) } else { (t, b) };
+    let between = large.center - small.center;
+    let height = between.magnitude();
+    let axis = between.normalize().ok()?;
+    let n = b.normal.normalize().ok()?;
+    if axis.dot(&n).abs() < 1.0 - 1e-9 {
+        return None;
+    }
+    let slope = (large.radius - small.radius) / height;
+    let to_apex = small.radius / slope;
+    let apex = small.center - axis * to_apex;
+    let mut cone = Cone::truncated(apex, axis, slope.atan(), to_apex, to_apex + height).ok()?;
+    // About its own axis, which may look against the arcs', the angles run up
+    // from the arc's other end.
+    let turns_up = (b.sweep_angle >= 0.0) == (axis.dot(&n) > 0.0);
+    let from = if turns_up {
+        b.start_angle
+    } else {
+        b.start_angle + b.sweep_angle
+    };
+    let x = b.x_axis.normalize().ok()?;
+    cone.ref_dir = (x * from.cos() + n.cross(&x) * from.sin())
+        .normalize()
+        .ok()?;
+    let sweep = b.sweep_angle.abs();
+    cone.angle_limits = (!same(sweep, crate::math::consts::TWO_PI)).then_some([0.0, sweep]);
+    Some(cone)
+}
+
 /// Create a face from a closed wire profile by re-deriving the host
 /// plane from edge samples (Newell best-fit).
 ///
@@ -2294,6 +2388,10 @@ pub fn extrude_profile_regions(
 /// swept volume. A result that fails it is refused with
 /// [`OperationError::ProfileMismatch`] -- a valid solid is not enough --
 /// and any failure leaves `model` as it was.
+///
+/// Bodies that only touch along an edge, those of regions that share a corner or
+/// of one outline that comes back to it, are built where the ordinary route
+/// refuses, and stay bodies of their own.
 #[allow(clippy::too_many_arguments)] // Reason: the same frame+payload signature as extrude_profile_regions.
 pub fn extrude_profile_regions_checked(
     model: &mut BRepModel,
@@ -2304,6 +2402,31 @@ pub fn extrude_profile_regions_checked(
     distance: f64,
     direction: Option<Vector3>,
     tolerance: crate::math::Tolerance,
+) -> OperationResult<(u32, crate::operations::profile_check::ProfileCheck)> {
+    let mut build = |regions: &[ProfileRegion], touching: bool| {
+        extrude_regions(
+            model, origin, u_axis, v_axis, regions, distance, direction, tolerance, touching,
+        )
+    };
+    build(regions, false).or_else(|refusal| {
+        let bodies = crate::operations::touching::bodies_of(regions, tolerance);
+        bodies.map_or(Err(refusal), |bodies| build(&bodies, true))
+    })
+}
+
+/// One go of [`extrude_profile_regions_checked`], over bodies that may only touch
+/// or not.
+#[allow(clippy::too_many_arguments)] // Reason: the same frame+payload signature as extrude_profile_regions.
+fn extrude_regions(
+    model: &mut BRepModel,
+    origin: Point3,
+    u_axis: Vector3,
+    v_axis: Vector3,
+    regions: &[ProfileRegion],
+    distance: f64,
+    direction: Option<Vector3>,
+    tolerance: crate::math::Tolerance,
+    touching: bool,
 ) -> OperationResult<(u32, crate::operations::profile_check::ProfileCheck)> {
     use crate::operations::profile_check::{check_against_profile, predict_extrude, refusal};
 
@@ -2320,7 +2443,7 @@ pub fn extrude_profile_regions_checked(
 
     let snapshot = crate::primitives::snapshot::ModelSnapshot::take(model);
     let solid = match build_profile_regions_extrude(
-        model, origin, u_axis, v_axis, regions, distance, direction, tolerance,
+        model, origin, u_axis, v_axis, regions, distance, direction, tolerance, touching,
     ) {
         Ok(solid) => solid,
         Err(e) => {
@@ -2349,6 +2472,7 @@ fn build_profile_regions_extrude(
     distance: f64,
     direction: Vector3,
     tolerance: crate::math::Tolerance,
+    touching: bool,
 ) -> OperationResult<u32> {
     use crate::primitives::r#loop::{Loop, LoopType};
 
@@ -2408,6 +2532,20 @@ fn build_profile_regions_extrude(
 
     let mut accumulator = region_solids[0];
     for &sid in &region_solids[1..] {
+        if touching {
+            let joined = crate::operations::boolean_general::boolean_step(
+                model,
+                accumulator,
+                sid,
+                crate::operations::boolean::BooleanOp::Union,
+                crate::operations::boolean::BooleanOptions::default(),
+                false,
+            );
+            accumulator = joined
+                .map_err(|e| OperationError::InvalidGeometry(e.to_string()))?
+                .0;
+            continue;
+        }
         accumulator = crate::operations::boolean::boolean_operation(
             model,
             accumulator,
@@ -2730,11 +2868,33 @@ pub(crate) fn build_analytic_loop(
                     weight_vec,
                     knots.clone(),
                 )
+                // A periodic spline's knots run past both ends of it: the
+                // edge's end control points are then its vertices, as every
+                // reader of a wall's rails takes them to be.
+                .and_then(|c| Ok((c.clamped()?, c.knots.first() < Some(&c.range.start))))
                 .map_err(|e| {
                     OperationError::InvalidGeometry(format!(
                         "analytic loop edge {i}: NURBS construction failed: {e:?}"
                     ))
-                })?;
+                });
+                let (curve, periodic) = curve?;
+                // Asked of these alone: no recorded step holds one, since none
+                // was built before, and a step that was built builds again.
+                if periodic {
+                    let met = own_crossing(&curve)
+                        .map_err(|e| OperationError::InvalidGeometry(e.to_string()))?;
+                    // Told to a tenth of a micron, a nothing without a sign.
+                    let told = |x: f64| (x * 1e4).round() / 1e4 + 0.0;
+                    if let Some(p) = met {
+                        return Err(OperationError::InvalidGeometry(format!(
+                            "analytic loop edge {i} meets itself at ({:.4}, {:.4}, {:.4}): an \
+                             outline goes round once and does not cross or touch itself",
+                            told(p.x),
+                            told(p.y),
+                            told(p.z)
+                        )));
+                    }
+                }
                 let range = curve.parameter_range();
                 let p_start = curve.point_at(range.start).map_err(|e| {
                     OperationError::NumericalError(format!(

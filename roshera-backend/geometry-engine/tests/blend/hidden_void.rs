@@ -2,8 +2,9 @@
 // test framework's failure mechanism; the workspace production deny stands.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! What is hidden under a blend: a small void goes with the piece taken away, a
-//! void or a tunnel only partly in it is in the way, and one below it stays.
+//! What is hidden under a blend: a small void, a tunnel or a blind hole goes with
+//! the piece taken away, one only partly in it is in the way, and one below it
+//! stays.
 //!
 //! Volumes are closed forms: a round of radius r along an edge takes
 //! (1 - pi/4) r^2 of its section, a bevel of d takes d^2/2.
@@ -78,11 +79,16 @@ fn voids_and_tunnels_under_a_blend() {
             (
                 "a tunnel along the edge",
                 at([-1.0, 21.0], [0.3, 0.7], [0.3, 0.7]),
-                None,
+                Some(0.0),
             ),
             (
                 "a blind hole at the end",
                 at([-1.0, 3.0], [0.3, 0.7], [0.3, 0.7]),
+                Some(0.0),
+            ),
+            (
+                "a tunnel cut",
+                at([-1.0, 21.0], [0.5, 3.0], [0.5, 3.0]),
                 None,
             ),
             (
@@ -111,4 +117,22 @@ fn voids_and_tunnels_under_a_blend() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A peg on the end face over the piece a blend takes: it stands in the way, and is
+/// not taken for a hole.
+#[test]
+fn a_peg_at_the_end_is_in_the_way() {
+    use super::rim_rides::{block, combined};
+    use geometry_engine::operations::boolean::BooleanOp;
+    let mut m = BRepModel::new();
+    let part = block(&mut m, [0.0; 3], SIZE);
+    let peg = block(&mut m, [20.0, 0.3, 9.3], [2.0, 0.4, 0.4]);
+    let s = combined(&mut m, part, peg, BooleanOp::Union);
+    let before = m.calculate_solid_volume(s).unwrap();
+    let e = long_edge(&m, s);
+    let round = options(FilletType::Constant(4.0), HOLLOW);
+    let why = fillet_edges(&mut m, s, vec![e], round).unwrap_err();
+    assert!(why.to_string().contains("hole"), "{why}");
+    assert_eq!(m.calculate_solid_volume(s).unwrap(), before);
 }

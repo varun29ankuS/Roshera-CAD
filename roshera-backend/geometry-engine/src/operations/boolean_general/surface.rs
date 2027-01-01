@@ -47,8 +47,20 @@ impl Frame {
     /// the part of `x_hint` square to it, or any square direction where
     /// `x_hint` has none.
     pub fn new(origin: Point3, z: Vector3, x_hint: Vector3) -> Option<Frame> {
+        // Of the hint's length: less than this square to `z` is only rounding.
+        const NOTHING: f64 = 1e-12;
         let z = unit(z)?;
-        let x = unit(x_hint - z * x_hint.dot(&z)).or_else(|| unit(any_perpendicular(z)))?;
+        let square = |v: Vector3| unit(v - z * v.dot(&z));
+        let hint = unit(x_hint).unwrap_or(z);
+        let left = (hint - z * hint.dot(&z)).magnitude();
+        let x = if left <= NOTHING {
+            unit(any_perpendicular(z))?
+        } else if left < 0.5 {
+            // Most of it is taken away, and what rounding leaves along `z` counts.
+            square(square(x_hint)?)?
+        } else {
+            square(x_hint)?
+        };
         Some(Frame {
             origin,
             x,
@@ -278,7 +290,8 @@ impl AnalyticSurface {
             });
         }
         if let Some(sp) = any.downcast_ref::<Sphere>() {
-            let frame = Frame::from_axis(sp.center, Vector3::Z)
+            // Its own axis: the seam of a zone turned about it is a meridian of it.
+            let frame = Frame::new(sp.center, sp.north_dir, sp.ref_dir)
                 .ok_or(GeneralSsiError::DegenerateSurface("sphere frame"))?;
             return Ok(AnalyticSurface::Sphere {
                 frame,

@@ -1829,7 +1829,7 @@ const WELD_EXACT: f64 = 1e-7;
 
 /// Start and end of a loop-ordered profile edge (`None` for a full
 /// circle, which joins nothing).
-fn profile_edge_ends(e: &ProfileEdge) -> Option<([f64; 2], [f64; 2])> {
+pub(crate) fn profile_edge_ends(e: &ProfileEdge) -> Option<([f64; 2], [f64; 2])> {
     match e {
         ProfileEdge::Line { start, end } => Some((*start, *end)),
         ProfileEdge::Arc {

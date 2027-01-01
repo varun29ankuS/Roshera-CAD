@@ -219,10 +219,10 @@ fn sequential_adjacent_same_kind_fillet_refused_typed_and_rolled_back() {
     );
 }
 
-/// Chamfer mirror of the corrupting sequence — the same-kind scar gate
-/// covers both blend kinds.
+/// The second of two bevels at a corner is cut through the first: what both take there
+/// is taken once, and the part is as large as it has to be.
 #[test]
-fn sequential_adjacent_same_kind_chamfer_refused_typed_and_rolled_back() {
+fn sequential_adjacent_same_kind_chamfers_cut_each_other_exactly() {
     let mut model = BRepModel::new();
     let solid = make_box(&mut model);
     let (first, second_orig, _corner) = adjacent_top_pair(&model);
@@ -230,42 +230,17 @@ fn sequential_adjacent_same_kind_chamfer_refused_typed_and_rolled_back() {
         .into_iter()
         .find(|&(eid, _, _)| eid == second_orig)
         .expect("second edge is a top edge");
-
     chamfer_edges(&mut model, solid, vec![first], chamfer_opts(R))
         .expect("first single-edge chamfer must succeed");
-    let after_first = cert_summary(&mut model, solid);
-
     let second = find_top_edge_near(&model, sx, sy, R)
         .expect("adjacent top edge must survive the first chamfer");
-
-    let result = chamfer_edges(&mut model, solid, vec![second], chamfer_opts(R));
-
-    let err = match result {
-        Err(e) => e,
-        Ok(faces) => {
-            let after_second = cert_summary(&mut model, solid);
-            panic!(
-                "RED: second adjacent same-kind chamfer was ACCEPTED ({} faces) — \
-                 silent corruption. cert after call 1: [{after_first}]; \
-                 cert after call 2: [{after_second}]",
-                faces.len()
-            );
-        }
-    };
-
-    let type_ok = matches!(err, OperationError::BlendFailed(_));
-    let dbg = format!("{err:?}");
-    assert!(
-        type_ok && dbg.contains("AdjacentSameKindBlendScar"),
-        "refusal must be the typed BlendFailed(AdjacentSameKindBlendScar); got {err:?}"
-    );
-
+    chamfer_edges(&mut model, solid, vec![second], chamfer_opts(R))
+        .expect("the second runs on through the first");
     let cert = model.certify_solid(solid);
-    assert!(
-        cert.watertight && cert.self_intersection_free,
-        "post-refusal model must be the intact post-first-chamfer solid; cert: [{}]",
-        cert_summary(&mut model, solid)
-    );
+    assert!(cert.is_sound(), "{}", cert_summary(&mut model, solid));
+    let volume = model.calculate_solid_volume(solid).expect("a volume");
+    let want = BOX.powi(3) - R * R * BOX + R.powi(3) / 3.0;
+    assert!((volume - want).abs() < 1e-9 * want, "{volume} for {want}");
 }
 
 // =====================================================================
@@ -285,6 +260,7 @@ fn shared_corner_refusal_names_partial_corner_vertices_opt_in() {
     // As an event from before the two rounds could be cut against each other.
     let options = FilletOptions {
         mixed_corner: geometry_engine::operations::mixed_corner::MixedCornerShape::Refuse,
+        ride_rims: false,
         ..fillet_opts(R, Vec::new())
     };
     let err = fillet_edges(&mut model, solid, vec![e1, e2], options)

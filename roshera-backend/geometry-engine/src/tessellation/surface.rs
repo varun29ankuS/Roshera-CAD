@@ -260,16 +260,14 @@ pub fn tessellate_face(
         // the circles' t=0 — see create_cylinder_topology.) Empty-mesh-on-Err
         // contract, as for NURBS / generic curved faces.
         "Cylinder" => {
-            // SADDLE-35: the full-period annulus fragments (rim ring + full-period
-            // wavy lens boundary) from `split_cylinder_lateral_by_saddle` cannot be
-            // meshed by curved-CDT (neither loop closes in the (θ,z) chart). Stitch
-            // the two cached rims directly; declined for every other cylinder face.
-            if tessellate_cylinder_saddle_annulus(face, model, cache, mesh) {
-            } else if tessellate_cylinder_full_band(face, model, surface, cache, mesh) {
+            if tessellate_cylinder_full_band(face, model, surface, cache, mesh) {
                 // A full wall bounded by two coaxial closed circles and NO seam
                 // edge (how SolidWorks / most STEP writers emit a plain bore or
                 // pin): stitched rim-to-rim, conforming to the caps by
                 // construction, independent of where the chart's seam falls.
+            } else if tessellate_cylinder_wavy_annulus(face, model, cache, mesh) {
+                // One whose rings go up and down as they go round: neither closes
+                // in the (θ, z) chart, so curved-CDT has no outline to fill.
             } else if tessellate_cylinder_edge_band_conforming(face, model, surface, cache, mesh) {
                 // #42: imported straight-edge fillet quarter-band — stitched
                 // conforming to the trim loop's cached arcs/rails (curved-CDT
@@ -1830,14 +1828,32 @@ fn triangulate_exactly(
     let mut segments: Vec<[usize; 2]> = Vec::new();
     let mut points: Vec<(f64, f64)> = Vec::new();
     let mut of: Vec<usize> = Vec::new();
+    // Where a loop comes to one of its vertices again, as at the middle of a figure eight,
+    // the two are one point, though they were worked out a rounding apart.
+    let reach = pts2d.iter().fold(0.0_f64, |r, p| r.max(p.0.hypot(p.1)));
+    let near = 64.0 * f64::EPSILON * reach;
+    let mut met: std::collections::BTreeMap<(i64, i64), Vec<usize>> = Default::default();
+    // Cells much wider than that, of which each point is looked for in those beside it.
+    let cell = (reach * 1e-9).max(f64::MIN_POSITIVE);
     for &(s, e) in std::iter::once(&outer).chain(holes) {
-        let base = points.len();
-        let n = e - s;
-        for i in 0..n {
-            points.push(pts2d[s + i]);
-            of.push(s + i);
-            segments.push([base + i, base + (i + 1) % n]);
+        let mut own = Vec::with_capacity(e - s);
+        for (i, &p) in pts2d.iter().enumerate().take(e).skip(s) {
+            let at = ((p.0 / cell).floor() as i64, (p.1 / cell).floor() as i64);
+            let beside = (-1..=1).flat_map(|a| (-1..=1).map(move |b| (at.0 + a, at.1 + b)));
+            let same = beside
+                .filter_map(|c| met.get(&c))
+                .flatten()
+                .copied()
+                .find(|&k| (points[k].0 - p.0).hypot(points[k].1 - p.1) <= near);
+            own.push(same.unwrap_or_else(|| {
+                points.push(p);
+                of.push(i);
+                met.entry(at).or_default().push(points.len() - 1);
+                points.len() - 1
+            }));
         }
+        let ends = own.iter().zip(own.iter().cycle().skip(1));
+        segments.extend(ends.filter(|(a, b)| a != b).map(|(&a, &b)| [a, b]));
     }
     let (tris, split) = super::curved_cdt::triangulate_segments(&points, &segments).ok()?;
     if !split.is_empty() {
@@ -4314,29 +4330,47 @@ fn tessellate_spherical_face(
     cache: &EdgeSampleCache,
     mesh: &mut TriangleMesh,
 ) {
-    let mut part = TriangleMesh::new();
-    tessellate_spherical_by_shape(face, model, params, cache, &mut part);
     let sphere = model.surfaces.get(face.surface_id).and_then(|s| {
         s.as_any()
             .downcast_ref::<crate::primitives::surface::Sphere>()
     });
+    let rims = super::sphere_trim::rims(face, model, cache);
+    let from_edges = || {
+        let (sphere, rims) = (sphere?, rims.as_ref()?);
+        let tau = std::f64::consts::TAU;
+        let step = tau / arc_steps_for_quality(tau, sphere.radius, params).max(12) as f64;
+        // The most segments an arc may have are for the face's own reach over the ball: a
+        // shallow patch of a very large one has little of its turn.
+        let open = TessellationParams {
+            max_segments: usize::MAX,
+            ..params.clone()
+        };
+        let asked = tau / arc_steps_for_quality(tau, sphere.radius, &open).max(12) as f64;
+        let spacing = |reach: f64| {
+            (reach / params.max_segments.max(1) as f64)
+                .max(asked)
+                .min(step)
+        };
+        super::sphere_trim::mesh_from_rims(face, sphere, model, rims, &spacing).or_else(|| {
+            let band = super::sphere_band::mesh(face, sphere, model, cache, step)?;
+            Some((band, true))
+        })
+    };
+    let mut part = TriangleMesh::new();
+    tessellate_spherical_by_shape(face, model, params, cache, &from_edges, &mut part);
     if let Some(sphere) = sphere {
-        if let Some(rims) = super::sphere_trim::rims(face, model, cache) {
-            let tau = std::f64::consts::TAU;
-            let step = tau / arc_steps_for_quality(tau, sphere.radius, params).max(12) as f64;
-            // A mesh with a facet or two folded by its rim is still nearer
-            // the ball than one from its edges that cannot be as fine as
-            // asked: that one stands in only where it can.
-            let folded = super::sphere_trim::as_fine_as(step)
-                && !super::sphere_trim::faces_its_way(&part, face, sphere);
+        if let Some(rims) = rims.as_ref() {
+            let folded = !super::sphere_trim::faces_its_way(&part, face, sphere);
             let elsewhere = model
                 .cap_apex_hint
                 .get(&face.id)
                 .is_some_and(|p| !super::sphere_trim::holds(&part, sphere, *p));
-            if folded || elsewhere || !super::sphere_trim::meets_its_rims(&part, &rims) {
-                let from_rims =
-                    super::sphere_trim::mesh_from_rims(face, sphere, model, &rims, step)
-                        .or_else(|| super::sphere_band::mesh(face, sphere, model, cache, step));
+            let open = elsewhere || !super::sphere_trim::meets_its_rims(&part, rims);
+            if folded || open {
+                // A mesh with a facet or two folded by its rim is still nearer
+                // the ball than one from its edges that cannot be as fine as
+                // asked: that one stands in only where it can.
+                let from_rims = from_edges().filter(|(_, fine)| *fine || open).map(|m| m.0);
                 if std::env::var_os("ROSHERA_TESS_TRACE").is_some() {
                     eprintln!(
                         "[tess] sphere face {} {}; from its edges: {}",
@@ -4376,6 +4410,7 @@ fn tessellate_spherical_by_shape(
     model: &BRepModel,
     params: &TessellationParams,
     _cache: &EdgeSampleCache,
+    from_edges: &dyn Fn() -> Option<(TriangleMesh, bool)>,
     mesh: &mut TriangleMesh,
 ) {
     let surface = match model.surfaces.get(face.surface_id) {
@@ -4481,6 +4516,15 @@ fn tessellate_spherical_by_shape(
                 );
             }
         }
+    }
+
+    // A grid asks of every one of its points whether it is on the face, which
+    // took seconds beside a rim of some hundred samples, and does not end on
+    // the face's edges: it is for a face that cannot be meshed from them.
+    if let Some((from_edges, _)) = from_edges() {
+        *mesh = from_edges;
+        meshed_by("edges");
+        return;
     }
 
     // Special handling for poles to avoid degeneracies
@@ -11868,37 +11912,23 @@ fn emit_outward_triangle(mesh: &mut TriangleMesh, a: u32, b: u32, c: u32) {
     }
 }
 
-/// SADDLE-35: mesh a cylinder-lateral ANNULUS emitted by
-/// `split_cylinder_lateral_by_saddle` — its outer loop is a full-period rim ring
-/// and its single inner loop is a full-period WAVY ring of saddle-ellipse arcs
-/// (the Steinmetz lens boundary on this wall). Both loops ENCIRCLE the axis, so
-/// NEITHER closes into a simple polygon in the cylinder's unrolled `(θ, z)` chart;
-/// curved-CDT (which needs a UV-closed boundary) therefore emitted an empty mesh,
-/// leaving the two annuli as open holes — the residual `closed=false` /
-/// 1408-open-edge state on the otherwise brep-valid saddle solid.
+/// The wall of a cylinder between two rings that each go once round its axis and need not
+/// be level: what a hole or a rod is left with between two crossing walls, or between the
+/// blends of its two mouths. There is no seam edge between them.
 ///
-/// Since both loops are full-period cylinder rings, the band between them is meshed
-/// by directly STITCHING the two cached rims — the same conforming closed-ring
-/// stitch the ruled-annular collar (`tessellate_ruled_annular_band`) and the
-/// blend-torus stitcher use. It is watertight BY CONSTRUCTION: every rim sample is
-/// drawn from the shared `EdgeSampleCache` in canonical loop-edge order, so the
-/// wavy ring coincides sample-for-sample with the mating saddle wall's copy (the
-/// C+D shared arcs) and the outer rim with the adjacent planar box face — the weld
-/// then collapses the coincident boundary vertices with no residual crack.
+/// Neither ring closes into a simple polygon in the unrolled `(θ, z)` chart, which curved-CDT
+/// needs. A cylinder is ruled along its axis, so the two cached rings are STITCHED to each
+/// other instead. It is watertight by construction: every sample is from the shared
+/// `EdgeSampleCache`, in the loop's own order.
 ///
-/// Gated tightly on the saddle signature: a `Cylinder` face with exactly one inner
-/// loop that (a) carries an analytic `Ellipse` arc and (b) encircles the axis. A
-/// plain wall (no hole), a local circular pocket, or a local elliptical (angled-
-/// plane) hole all fail (a) or (b) and keep routing through curved-CDT, so no other
-/// cylinder face is affected.
-fn tessellate_cylinder_saddle_annulus(
+/// Any other face with one hole is declined: a window goes round no axis, and the loop of a
+/// wall with its seam goes round it once each way.
+fn tessellate_cylinder_wavy_annulus(
     face: &Face,
     model: &BRepModel,
     cache: &EdgeSampleCache,
     mesh: &mut TriangleMesh,
 ) -> bool {
-    use crate::primitives::curve::Ellipse;
-    use crate::primitives::qsic_curve::QsicCurve;
     use crate::primitives::surface::Cylinder;
 
     if face.inner_loops.len() != 1 {
@@ -11923,32 +11953,6 @@ fn tessellate_cylinder_saddle_annulus(
         Some(l) => l,
         None => return false,
     };
-
-    // Band marker (a): EITHER boundary loop carries an analytic saddle
-    // `Ellipse` arc (Slice-1 equal-radius lens) OR a `QsicCurve` arc
-    // (Slice-2 unequal-radius oval ring — same encircling-band topology,
-    // wavy quartic instead of ellipse). The wavy ring may land as the
-    // face's OUTER loop after reconstruction (the middle-to-rim band of the
-    // unequal-bore tool wall carries the quartic as its outer boundary), so
-    // both loops are checked. Marker (b) below then requires BOTH loops to
-    // encircle the axis, so bore-wall WINDOW ovals (non-encircling) still
-    // decline and route through curved-CDT.
-    let loop_has_band_arc = |lp: &crate::primitives::r#loop::Loop| -> bool {
-        lp.edges.iter().any(|&eid| {
-            model
-                .edges
-                .get(eid)
-                .and_then(|e| model.curves.get(e.curve_id))
-                .map(|c| {
-                    c.as_any().downcast_ref::<Ellipse>().is_some()
-                        || c.as_any().downcast_ref::<QsicCurve>().is_some()
-                })
-                .unwrap_or(false)
-        })
-    };
-    if !loop_has_band_arc(inner_loop) && !loop_has_band_arc(outer_loop) {
-        return false;
-    }
 
     // Cached rings in canonical loop-edge order — the SAME shared polyline the
     // mating wall / adjacent planar face sample, so the weld is exact.
@@ -11995,7 +11999,7 @@ fn tessellate_cylinder_saddle_annulus(
         acc
     };
 
-    // Marker (b): both rings must ENCIRCLE the axis: walked once round, the
+    // Both rings must ENCIRCLE the axis: walked once round, the
     // angle about it comes back a whole turn on. Angles spread all round are
     // not that: a hole that reaches more than half way round and comes back,
     // or a loop of both rims and the seam between them, leaves no wide gap and
@@ -12161,6 +12165,64 @@ fn tessellate_nurbs_face(
     }
 }
 
+/// The four edges of a fillet face from the one along its first contact on: that, the one
+/// where it ends, the one along its second contact and the one where it starts. `None`
+/// where they are not the four sides of its surface.
+fn fillet_edges_in_turn(
+    surface: &dyn Surface,
+    edges: &[crate::primitives::edge::EdgeId],
+    model: &BRepModel,
+    cache: &EdgeSampleCache,
+) -> Option<[crate::primitives::edge::EdgeId; 4]> {
+    let &[a, b, c, d] = edges else {
+        return None;
+    };
+    let ((u0, u1), (v0, v1)) = surface.parameter_bounds();
+    let corner = |u: f64, v: f64| surface.point_at(u, v).ok();
+    let corners = [
+        corner(u0, v0)?,
+        corner(u1, v0)?,
+        corner(u1, v1)?,
+        corner(u0, v1)?,
+    ];
+    let near = 4.0 * Tolerance::default().distance();
+    // Whether an edge goes from the one corner to the other, along the first contact and
+    // the second the way the surface does.
+    let goes = |edge, from: usize, to: usize, either: bool| {
+        let drawn = cache.get_or_compute(edge, model);
+        let (Some(first), Some(last)) = (drawn.first(), drawn.last()) else {
+            return false;
+        };
+        let is = |p: &Point3, q: &Point3| {
+            p.distance(&corners[from]) <= near && q.distance(&corners[to]) <= near
+        };
+        is(first, last) || either && is(last, first)
+    };
+    let ways = [[a, b, c, d], [d, c, b, a]];
+    let turns = ways.into_iter().flat_map(|way| {
+        (0..4).map(move |k| {
+            let mut way = way;
+            way.rotate_left(k);
+            way
+        })
+    });
+    let mut turns = turns.filter(|&[first, end, second, start]| {
+        goes(first, 0, 1, false)
+            && goes(end, 1, 2, true)
+            && goes(second, 3, 2, false)
+            && goes(start, 3, 0, true)
+    });
+    turns.next()
+}
+
+/// Whether `p` is farther from `at` than `q` is.
+fn farther(p: Option<&Point3>, q: Option<&Point3>, at: Option<&Point3>) -> bool {
+    match (p, q, at) {
+        (Some(p), Some(q), Some(at)) => p.distance(at) > q.distance(at),
+        _ => false,
+    }
+}
+
 /// Tessellate a fillet face (CylindricalFillet, ToroidalFillet,
 /// SphericalFillet, VariableRadiusFillet).
 ///
@@ -12236,7 +12298,27 @@ fn tessellate_fillet_face(
         return;
     };
 
-    if outer_loop.edges.len() != 4 {
+    let rolled = surface
+        .as_any()
+        .is::<crate::primitives::fillet_surfaces::VariableRadiusFillet>();
+    let around = rolled
+        .then(|| fillet_edges_in_turn(surface, &outer_loop.edges, model, cache))
+        .flatten();
+    if rolled && around.is_none() {
+        // One whose sides are in pieces, that ends in a point or that goes round an
+        // edge in its way: drawn inside its own boundary, as any curved face.
+        if let Err(e) =
+            super::curved_cdt::tessellate_curved_cdt(surface, face, model, params, cache, mesh)
+        {
+            // No mesh, which leaves the shell open, says it louder than one that
+            // does not end where the face does.
+            tracing::warn!("a rolled fillet face {:?} is not drawn: {:?}", face.id, e);
+        }
+        return;
+    }
+    let edges = around.map_or_else(|| outer_loop.edges.clone(), |all| all.to_vec());
+
+    if edges.len() != 4 {
         // #70 — a straight-spine cylindrical fillet face NOTCHED by a
         // crossing chamfer carries a ≥5-edge loop (retrimmed cap arc +
         // wall∩cylinder elliptical arc + retrimmed contact seam + the
@@ -12285,10 +12367,29 @@ fn tessellate_fillet_face(
         return;
     }
 
-    let trim1 = cache.get_or_compute(outer_loop.edges[0], model);
-    let cap_v1 = cache.get_or_compute(outer_loop.edges[1], model);
-    let trim2 = cache.get_or_compute(outer_loop.edges[2], model);
-    let cap_v0 = cache.get_or_compute(outer_loop.edges[3], model);
+    // Each side in the order the contract names, whichever way its own curve
+    // runs: the loop's flag says which. A rolled round's loop may go round either
+    // way and start on any side: its contacts were found to run with the surface,
+    // and its ends run from where the one stops and to where it starts.
+    let along = around.map(|_| cache.get_or_compute(edges[0], model));
+    let side = |k: usize, named: bool| {
+        let samples = cache.get_or_compute(edges[k], model);
+        let backwards = match (&along, k) {
+            (None, _) => outer_loop.orientations.get(k).is_some_and(|f| *f != named),
+            (Some(along), 1) => farther(samples.first(), samples.last(), along.last()),
+            (Some(along), 3) => farther(samples.last(), samples.first(), along.first()),
+            (Some(_), _) => false,
+        };
+        if backwards {
+            Arc::new(samples.iter().rev().copied().collect::<Vec<Point3>>())
+        } else {
+            samples
+        }
+    };
+    let trim1 = side(0, true);
+    let cap_v1 = side(1, true);
+    let trim2 = side(2, false);
+    let cap_v0 = side(3, true);
 
     if trim1.len() < 2 || trim2.len() < 2 || cap_v0.len() < 2 || cap_v1.len() < 2 {
         tessellate_fillet_face_grid_fallback(face, model, params, mesh);
@@ -13373,6 +13474,66 @@ pub(crate) struct FaceMembership<'a> {
     /// loop may run through a pole or round one, which its polygon in `(u,
     /// v)` does not close over. It answers instead of the polygons.
     traced: Option<crate::operations::boolean_general::domain::Domain<'a>>,
+    /// The face is all of a patch with a side that is one point
+    /// ([`pointed_patch`]): `outer` is the patch's own border, not a polygon
+    /// through its edges' samples, and no chord stands off it.
+    whole_patch: bool,
+}
+
+/// The border in `(u, v)` of a spline patch one of whose sides is one point,
+/// where the loop with the samples `polygon` runs along that border and nowhere
+/// else: the face is the whole patch.
+///
+/// Every `(u, v)` along such a side is the same point, so its projection names
+/// any of them, and the polygon through the samples cut across the patch from
+/// there to the samples beside it. A ray through the corner of a rounded plate,
+/// 0.05 mm from where the patch comes to its point, passed through the plate.
+fn pointed_patch(surface: &dyn Surface, polygon: &[(f64, f64)]) -> Option<Vec<(f64, f64)>> {
+    let on = surface
+        .as_any()
+        .downcast_ref::<crate::primitives::surface::GeneralNurbsSurface>()?;
+    let net = &on.nurbs.control_points;
+    let slack = Tolerance::default().distance();
+    let point = |side: &mut dyn Iterator<Item = Option<&Point3>>| {
+        let side: Option<Vec<&Point3>> = side.collect();
+        side.is_some_and(|s| s.windows(2).all(|p| p[0].distance(p[1]) <= 1e-9))
+    };
+    let pointed = point(&mut net.iter().map(|row| row.first()))
+        || point(&mut net.iter().map(|row| row.last()))
+        || [net.first(), net.last()]
+            .into_iter()
+            .flatten()
+            .any(|row| point(&mut row.iter().map(Some)));
+    if !pointed || polygon.is_empty() {
+        return None;
+    }
+    let ((u0, u1), (v0, v1)) = surface.parameter_bounds();
+    let along = |&(u, v): &(f64, f64)| {
+        let side = |x: f64, a: f64, b: f64| if x - a < b - x { a } else { b };
+        let Ok(p) = surface.point_at(u, v) else {
+            return false;
+        };
+        [(side(u, u0, u1), v), (u, side(v, v0, v1))]
+            .into_iter()
+            .any(|(u, v)| {
+                surface
+                    .point_at(u, v)
+                    .is_ok_and(|q| q.distance(&p) <= slack)
+            })
+    };
+    // Along all of it: the loop goes past all four corners.
+    let corners = [(u0, v0), (u1, v0), (u1, v1), (u0, v1)];
+    let passes = |&(u, v): &(f64, f64)| {
+        let Ok(c) = surface.point_at(u, v) else {
+            return false;
+        };
+        polygon.iter().any(|&(u, v)| {
+            surface
+                .point_at(u, v)
+                .is_ok_and(|q| q.distance(&c) <= slack)
+        })
+    };
+    (polygon.iter().all(along) && corners.iter().all(passes)).then(|| corners.to_vec())
 }
 
 /// The `v` range a face's loop polygons confine it to, padded for rounding:
@@ -14144,12 +14305,24 @@ impl<'a> FaceMembership<'a> {
         let surface = model.surfaces.get(face.surface_id);
         let traced = surface.and_then(|s| {
             use crate::operations::boolean_general::{face_domain, recognise, AnalyticSurface};
-            s.as_any()
-                .downcast_ref::<crate::primitives::surface::SurfaceOfRevolution>()?;
-            let on = recognise::recognise(s).ok()?;
-            matches!(on, AnalyticSurface::Revolved { .. })
-                .then(|| face_domain::face_domain(model, face.id).ok())
-                .flatten()
+            let any = s.as_any();
+            // A ball's face within arcs of several circles: near a pole its
+            // loops' polygons do not follow them, and a ball let into a stack
+            // of boxes was read as whole up to 1.5 mm inside them.
+            let several = || {
+                let on = s.point_at(0.0, 0.0).ok()?;
+                let near = Tolerance::default();
+                let read = crate::operations::boolean::spherical_circular_membership;
+                read(model, face, s, &on, &near).is_none().then_some(())
+            };
+            if any.is::<crate::primitives::surface::Sphere>() {
+                several()?;
+            } else {
+                any.downcast_ref::<crate::primitives::surface::SurfaceOfRevolution>()?;
+                let on = recognise::recognise(s).ok()?;
+                matches!(on, AnalyticSurface::Revolved { .. }).then_some(())?;
+            }
+            face_domain::face_domain(model, face.id).ok()
         });
         if traced.is_some() {
             return Self {
@@ -14166,9 +14339,20 @@ impl<'a> FaceMembership<'a> {
                 chords: std::sync::OnceLock::new(),
                 v_window: None,
                 traced,
+                whole_patch: false,
             };
         }
-        let outer = LoopMembership::build(face.outer_loop, model, surface);
+        let mut outer = LoopMembership::build(face.outer_loop, model, surface);
+        let border = match (&outer, surface) {
+            (LoopMembership::Polygon(polygon), Some(s)) if face.inner_loops.is_empty() => {
+                pointed_patch(s, polygon)
+            }
+            _ => None,
+        };
+        let whole_patch = border.is_some();
+        if let Some(border) = border {
+            outer = LoopMembership::Polygon(border);
+        }
         let outer_complement =
             surface.is_some_and(|s| outer_loop_bounds_complement(face, model, s, &outer));
         let holes: Vec<LoopMembership> = face
@@ -14192,6 +14376,7 @@ impl<'a> FaceMembership<'a> {
             chords: std::sync::OnceLock::new(),
             v_window,
             traced: None,
+            whole_patch,
         }
     }
 
@@ -14253,6 +14438,9 @@ impl<'a> FaceMembership<'a> {
 
     /// [`loop_chords`] of the face, its ends read from the loop polygons.
     fn build_chords(&self) -> Vec<LoopChord> {
+        if self.whole_patch {
+            return Vec::new();
+        }
         fn polygon(lp: &LoopMembership) -> Option<&[(f64, f64)]> {
             match lp {
                 LoopMembership::Polygon(p) => Some(p.as_slice()),
@@ -14297,7 +14485,7 @@ impl<'a> FaceMembership<'a> {
                 .cloned()
                 .collect()
         };
-        if self.traced.is_some() {
+        if self.traced.is_some() || self.whole_patch {
             return Vec::new();
         }
         if let Some(all) = self.chords.get() {

@@ -517,9 +517,17 @@ impl Edge {
         Ok(total_length)
     }
 
-    /// Split edge at parameter t
+    /// Split the edge at `t` of its own way, into the part from its start and the part to
+    /// its end.
     pub fn split_at(&self, t: f64) -> (Edge, Edge) {
         let curve_t = self.edge_to_curve_parameter(t);
+        let low = ParameterRange::new(self.param_range.start, curve_t);
+        let high = ParameterRange::new(curve_t, self.param_range.end);
+        // An edge that runs against its curve starts at the curve's far end.
+        let (from_start, to_end) = match self.orientation {
+            EdgeOrientation::Forward => (low, high),
+            EdgeOrientation::Backward => (high, low),
+        };
 
         let first = Edge {
             id: self.id,
@@ -527,7 +535,7 @@ impl Edge {
             end_vertex: INVALID_VERTEX_ID, // To be set by caller
             curve_id: self.curve_id,
             orientation: self.orientation,
-            param_range: ParameterRange::new(self.param_range.start, curve_t),
+            param_range: from_start,
             attributes: self.attributes.clone(),
             cached_length: f64::NAN,
             tolerance: self.tolerance,
@@ -547,7 +555,7 @@ impl Edge {
             end_vertex: self.end_vertex,
             curve_id: self.curve_id,
             orientation: self.orientation,
-            param_range: ParameterRange::new(curve_t, self.param_range.end),
+            param_range: to_end,
             attributes: self.attributes.clone(),
             cached_length: f64::NAN,
             tolerance: self.tolerance,
@@ -1658,22 +1666,20 @@ mod tests {
         assert!((right.param_range.end - 0.8).abs() < 1e-15);
     }
 
+    /// Each half lies where the edge did, gone the way the edge goes.
     #[test]
-    fn edge_split_at_with_backward_orientation_partitions_in_curve_space() {
-        let e = Edge::new(
-            5,
-            1,
-            2,
-            7,
-            EdgeOrientation::Backward,
-            ParameterRange::new(0.0, 1.0),
-        );
-        // edge_to_curve_parameter(0.5) for Backward range[0,1] = 1 - 0.5 = 0.5.
-        let (left, right) = e.split_at(0.5);
-        assert!((left.param_range.start - 0.0).abs() < 1e-15);
-        assert!((left.param_range.end - 0.5).abs() < 1e-15);
-        assert!((right.param_range.start - 0.5).abs() < 1e-15);
-        assert!((right.param_range.end - 1.0).abs() < 1e-15);
+    fn edge_split_at_keeps_both_halves_where_they_were() {
+        let (curves, line) = line_store(Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 0.0, 0.0));
+        for way in [EdgeOrientation::Forward, EdgeOrientation::Backward] {
+            let e = Edge::new(5, 1, 2, line, way, ParameterRange::new(0.2, 0.8));
+            let x = |e: &Edge, t: f64| e.evaluate(t, &curves).expect("on the line").x;
+            let (left, right) = e.split_at(0.25);
+            for (half, from, to) in [(&left, 0.0, 0.25), (&right, 0.25, 1.0)] {
+                assert!((x(half, 0.0) - x(&e, from)).abs() < 1e-15, "{way:?}");
+                assert!((x(half, 1.0) - x(&e, to)).abs() < 1e-15, "{way:?}");
+            }
+            assert_eq!((left.start_vertex, right.end_vertex), (1, 2));
+        }
     }
 
     // ---- tessellation -------------------------------------------------------

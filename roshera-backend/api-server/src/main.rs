@@ -11188,6 +11188,39 @@ pub(crate) fn build_router(state: AppState) -> Router {
                 )),
         )
         .route(
+            "/api/geometry/height_field",
+            post(handlers::height_field::create_height_field)
+                .route_layer(axum::middleware::from_fn(
+                    auth_middleware::require_create_geometry,
+                ))
+                .route_layer(axum::middleware::from_fn_with_state(
+                    intent_gate.clone(),
+                    require_declared_intent,
+                )),
+        )
+        .route(
+            "/api/geometry/scaled_loft",
+            post(handlers::outlines::create_scaled_loft)
+                .route_layer(axum::middleware::from_fn(
+                    auth_middleware::require_create_geometry,
+                ))
+                .route_layer(axum::middleware::from_fn_with_state(
+                    intent_gate.clone(),
+                    require_declared_intent,
+                )),
+        )
+        .route(
+            "/api/geometry/path_sweep",
+            post(handlers::outlines::create_path_sweep)
+                .route_layer(axum::middleware::from_fn(
+                    auth_middleware::require_create_geometry,
+                ))
+                .route_layer(axum::middleware::from_fn_with_state(
+                    intent_gate.clone(),
+                    require_declared_intent,
+                )),
+        )
+        .route(
             "/api/geometry/import_step",
             post(import_step_geometry)
                 .route_layer(axum::middleware::from_fn(

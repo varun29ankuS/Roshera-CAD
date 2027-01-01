@@ -4500,94 +4500,7 @@ impl GeneralNurbsSurface {
     /// most `RETREAT_STEPS` evaluations, then a stable control-net fallback —
     /// it never loops, never panics, never divides by zero.
     fn robust_normal(&self, u: f64, v: f64) -> MathResult<Vector3> {
-        // Below this the `du × dv` cross is treated as degenerate.
-        const DEGEN: f64 = 1e-9;
-        // Minimal inward retreat as a fraction of span, doubling each step.
-        const BASE_FRAC: f64 = 1.0e-4;
-        const RETREAT_STEPS: i32 = 30;
-
-        let ((umin, umax), (vmin, vmax)) = self.parameter_bounds();
-        let span_u = (umax - umin).max(f64::EPSILON);
-        let span_v = (vmax - vmin).max(f64::EPSILON);
-
-        // Primary: the exact `du × dv` normal. This is the ONLY path taken by
-        // a well-conditioned point (the overwhelming majority of queries).
-        let e = self.nurbs.evaluate_derivatives(u, v, 1, 1);
-        if let (Some(du), Some(dv)) = (e.du, e.dv) {
-            let n = du.cross(&dv);
-            if n.magnitude() > DEGEN {
-                return n.normalize();
-            }
-        }
-
-        // Degenerate pole. Push whichever parameter is ON a domain boundary
-        // inward (that is the collapsed direction); if the point is interior
-        // yet still degenerate, nudge both toward the domain centre. The
-        // retreat starts minimal so the limiting normal is faithful, and
-        // grows geometrically so a degeneracy that occupies a band is still
-        // escaped within the bounded step budget.
-        let bnd = 1.0e-9;
-        let du_dir: f64 = if (u - umin).abs() <= bnd * (1.0 + span_u) {
-            1.0
-        } else if (umax - u).abs() <= bnd * (1.0 + span_u) {
-            -1.0
-        } else {
-            0.0
-        };
-        let dv_dir: f64 = if (v - vmin).abs() <= bnd * (1.0 + span_v) {
-            1.0
-        } else if (vmax - v).abs() <= bnd * (1.0 + span_v) {
-            -1.0
-        } else {
-            0.0
-        };
-        let cu = 0.5 * (umin + umax);
-        let cv = 0.5 * (vmin + vmax);
-        for k in 0..RETREAT_STEPS {
-            let frac = (BASE_FRAC * 2.0f64.powi(k)).min(1.0);
-            let (uu, vv) = if du_dir != 0.0 || dv_dir != 0.0 {
-                (
-                    if du_dir != 0.0 {
-                        u + du_dir * frac * span_u
-                    } else {
-                        u
-                    },
-                    if dv_dir != 0.0 {
-                        v + dv_dir * frac * span_v
-                    } else {
-                        v
-                    },
-                )
-            } else {
-                (u + (cu - u) * frac, v + (cv - v) * frac)
-            };
-            let uu = uu.clamp(umin, umax);
-            let vv = vv.clamp(vmin, vmax);
-            let e2 = self.nurbs.evaluate_derivatives(uu, vv, 1, 1);
-            if let (Some(du), Some(dv)) = (e2.du, e2.dv) {
-                let n = du.cross(&dv);
-                if n.magnitude() > DEGEN {
-                    return n.normalize();
-                }
-            }
-        }
-
-        // Deterministic fallback (reached only for a wholly degenerate net):
-        // the first well-formed control-net facet normal. Never panics.
-        let cp = &self.nurbs.control_points;
-        for row in cp.windows(2) {
-            let (r0, r1) = (&row[0], &row[1]);
-            let cols = r0.len().min(r1.len());
-            for j in 0..cols.saturating_sub(1) {
-                let e_u = r1[j] - r0[j];
-                let e_v = r0[j + 1] - r0[j];
-                let n = e_u.cross(&e_v);
-                if n.magnitude() > DEGEN {
-                    return n.normalize();
-                }
-            }
-        }
-        Err(MathError::DivisionByZero)
+        spline_normal(&self.nurbs, u, v)
     }
 }
 
@@ -4695,6 +4608,118 @@ impl GeneralNurbsSurface {
         }
         (u, v, dist)
     }
+}
+
+/// The unit normal of a spline surface, and where one of its sides is a point or it folds,
+/// what the normal tends to there.
+pub(crate) fn spline_normal(
+    nurbs: &crate::math::nurbs::NurbsSurface,
+    u: f64,
+    v: f64,
+) -> MathResult<Vector3> {
+    // Below this the `du × dv` cross is treated as degenerate.
+    const DEGEN: f64 = 1e-9;
+    // Minimal inward retreat as a fraction of span, doubling each step.
+    const BASE_FRAC: f64 = 1.0e-4;
+    const RETREAT_STEPS: i32 = 30;
+
+    let ((umin, umax), (vmin, vmax)) = nurbs.parameter_bounds();
+    let span_u = (umax - umin).max(f64::EPSILON);
+    let span_v = (vmax - vmin).max(f64::EPSILON);
+
+    // Primary: the exact `du × dv` normal. This is the ONLY path taken by
+    // a well-conditioned point (the overwhelming majority of queries).
+    let e = nurbs.evaluate_derivatives(u, v, 1, 1);
+    if let (Some(du), Some(dv)) = (e.du, e.dv) {
+        let n = du.cross(&dv);
+        if n.magnitude() > DEGEN {
+            return n.normalize();
+        }
+    }
+
+    // Degenerate pole. Push whichever parameter is ON a domain boundary
+    // inward (that is the collapsed direction); if the point is interior
+    // yet still degenerate, nudge both toward the domain centre. The
+    // retreat starts minimal so the limiting normal is faithful, and
+    // grows geometrically so a degeneracy that occupies a band is still
+    // escaped within the bounded step budget.
+    let bnd = 1.0e-9;
+    let du_dir: f64 = if (u - umin).abs() <= bnd * (1.0 + span_u) {
+        1.0
+    } else if (umax - u).abs() <= bnd * (1.0 + span_u) {
+        -1.0
+    } else {
+        0.0
+    };
+    let dv_dir: f64 = if (v - vmin).abs() <= bnd * (1.0 + span_v) {
+        1.0
+    } else if (vmax - v).abs() <= bnd * (1.0 + span_v) {
+        -1.0
+    } else {
+        0.0
+    };
+    // On a whole side that is one point the derivative along it vanishes, and
+    // a step `d` off it is `d` times the mixed one: that is where the normal
+    // tends to, exactly.
+    if let (Some(du), Some(dv), Some(mixed)) = (e.du, e.dv, e.duv) {
+        let limit = if du_dir != 0.0 && dv.magnitude() <= DEGEN * du.magnitude() {
+            du.cross(&mixed) * du_dir
+        } else if dv_dir != 0.0 && du.magnitude() <= DEGEN * dv.magnitude() {
+            mixed.cross(&dv) * dv_dir
+        } else {
+            Vector3::ZERO
+        };
+        if limit.magnitude() > DEGEN {
+            return limit.normalize();
+        }
+    }
+    let cu = 0.5 * (umin + umax);
+    let cv = 0.5 * (vmin + vmax);
+    for k in 0..RETREAT_STEPS {
+        let frac = (BASE_FRAC * 2.0f64.powi(k)).min(1.0);
+        let (uu, vv) = if du_dir != 0.0 || dv_dir != 0.0 {
+            (
+                if du_dir != 0.0 {
+                    u + du_dir * frac * span_u
+                } else {
+                    u
+                },
+                if dv_dir != 0.0 {
+                    v + dv_dir * frac * span_v
+                } else {
+                    v
+                },
+            )
+        } else {
+            (u + (cu - u) * frac, v + (cv - v) * frac)
+        };
+        let uu = uu.clamp(umin, umax);
+        let vv = vv.clamp(vmin, vmax);
+        let e2 = nurbs.evaluate_derivatives(uu, vv, 1, 1);
+        if let (Some(du), Some(dv)) = (e2.du, e2.dv) {
+            let n = du.cross(&dv);
+            if n.magnitude() > DEGEN {
+                return n.normalize();
+            }
+        }
+    }
+
+    // Deterministic fallback (reached only for a wholly degenerate net):
+    // the first well-formed control-net facet normal. Never panics.
+    let cp = &nurbs.control_points;
+    for row in cp.windows(2) {
+        let (r0, r1) = (&row[0], &row[1]);
+        let cols = r0.len().min(r1.len());
+        for j in 0..cols.saturating_sub(1) {
+            let e_u = r1[j] - r0[j];
+            let e_v = r0[j + 1] - r0[j];
+            let n = e_u.cross(&e_v);
+            if n.magnitude() > DEGEN {
+                return n.normalize();
+            }
+        }
+    }
+    Err(MathError::DivisionByZero)
 }
 
 /// [`Surface::partials_at`] of a surface held as the spline `nurbs`.

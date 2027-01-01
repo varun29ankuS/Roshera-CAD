@@ -183,7 +183,9 @@ pub(crate) fn kernel_surface(on: &AnalyticSurface) -> Option<Box<dyn Surface>> {
         AnalyticSurface::Cone { half_angle, .. } => {
             Box::new(Cone::new(f.origin, f.z, half_angle).ok()?)
         }
-        AnalyticSurface::Sphere { radius, .. } => Box::new(Sphere::new(f.origin, radius).ok()?),
+        AnalyticSurface::Sphere { radius, .. } => {
+            Box::new(Sphere::with_orientation(f.origin, radius, f.x, f.z).ok()?)
+        }
         AnalyticSurface::Torus { major, minor, .. } => {
             Box::new(Torus::new(f.origin, f.z, major, minor).ok()?)
         }

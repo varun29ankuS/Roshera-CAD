@@ -1,6 +1,8 @@
 //! A hole's wall is meshed as one strip from rim to rim: no point inside it,
 //! no more facets than its rims ask for, and the same solid as before.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::f64::consts::PI;
 
 use geometry_engine::harness::watertight::manifold_report_mesh;

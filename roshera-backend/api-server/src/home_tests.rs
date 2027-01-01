@@ -184,8 +184,7 @@ fn account(name: &str) -> crate::handlers::auth::RegisterRequest {
 /// Mutation: ask `has_users` without the lock -> RED; never ask it -> RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_single_user_app_takes_one_account() {
-    use crate::handlers::auth::{account_setup, register_on};
-    use axum::extract::State;
+    use crate::handlers::auth::{register_on, setup_on};
     let mut state = crate::router_integration_tests::make_test_state().await;
     let dir = tempfile::tempdir().expect("dir");
     let app = boot(&[("ROSHERA_HOME", &dir.path().to_string_lossy())]).expect("boots");
@@ -199,8 +198,12 @@ async fn a_single_user_app_takes_one_account() {
     };
     state.database = create_database(&config).await.expect("opens");
     let waits = || async {
-        let answer = account_setup(State(state.clone())).await.expect("answered");
-        answer.0.needs_first_account
+        let own = setup_on(&state, true).await.expect("answered").0;
+        let team = setup_on(&state, false).await.expect("answered").0;
+        // The sign-in screen sends nobody to an administrator who is not there.
+        assert!(own.one_account && !team.one_account);
+        assert_eq!(own.needs_first_account, team.needs_first_account);
+        own.needs_first_account
     };
     assert!(waits().await);
     // A refused password leaves the place free, and says which rule it broke.

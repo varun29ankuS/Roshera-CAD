@@ -12,6 +12,7 @@ use super::*;
 use crate::operations::boolean_general::error::GeneralSsiError;
 use crate::operations::boolean_general::ssi::solve::{intersect_carriers, Found};
 use crate::operations::boolean_general::surface::AnalyticSurface;
+use crate::operations::boolean_general::Frame;
 use crate::primitives::curve::Curve;
 
 /// The biquadratic patch `z = a x² + b x y + c y² + d` over `|x|, |y| <= half`,
@@ -181,9 +182,10 @@ fn two_branches_a_hair_apart_stay_two() {
 }
 
 /// Touched at its top the patch gives one point and no branch, a micrometre
-/// past it nothing; crossed at a saddle it is refused, not answered.
+/// past it nothing; at a saddle four arms come to one node, and a micrometre past
+/// it two branches go by.
 #[test]
-fn a_touch_is_a_point_and_a_saddle_is_refused() {
+fn a_touch_is_a_point_and_a_saddle_a_node() {
     let dome = quadric(100.0, [-1e-2, 3e-3, -2e-2, 0.0]);
     let level = |z: f64| plane([0.0, 0.0, z], [0.0, 0.0, 1.0]);
     let found = meet(&dome, &level(0.0)).unwrap();
@@ -193,6 +195,76 @@ fn a_touch_is_a_point_and_a_saddle_is_refused() {
     let found = meet(&dome, &level(1e-6)).unwrap();
     assert!(found.branches.is_empty() && found.touching.is_empty());
     let saddle = quadric(100.0, [1e-2, 0.0, -2e-2, 0.0]);
-    let crossed = meet(&saddle, &level(0.0));
-    assert!(matches!(crossed, Err(GeneralSsiError::Unproved(_))));
+    let crossed = meet(&saddle, &level(0.0)).unwrap();
+    assert_eq!((crossed.nodes.len(), crossed.touching.len()), (1, 0));
+    assert!(crossed.nodes[0].distance(&Point3::ORIGIN) < 1e-6);
+    assert_eq!(crossed.branches.len(), 4);
+    for b in &crossed.branches {
+        // On x = ±√2 y all along, from the node to the patch's side.
+        let (lo, hi) = b.domain();
+        let ends = [b.position(lo), b.position(hi)].map(|p| p.distance(&Point3::ORIGIN));
+        assert!(ends[0].min(ends[1]) < 1e-6 && ends[0].max(ends[1]) > 100.0);
+        for i in 0..=20 {
+            let p = b.position(lo + (hi - lo) * f64::from(i) / 20.0);
+            assert!(
+                (p.x.abs() - 2.0_f64.sqrt() * p.y.abs()).abs() < 1e-7,
+                "{p:?}"
+            );
+        }
+    }
+    let past = meet(&saddle, &level(1e-6)).unwrap();
+    assert_eq!((past.branches.len(), past.nodes.len()), (2, 0));
+}
+
+/// A round along a straight edge, over one that turns away round a corner where the
+/// two come to one another: their surfaces touch there at a saddle, from the side as
+/// near the end of what is looked at as they lie.
+#[test]
+fn a_rod_that_touches_a_ring_beside_it_crosses_it_from_there() {
+    let v = Vector3::new;
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let frame = |origin, z, x| Frame::new(origin, z, x).unwrap();
+    let rings = [v(-half, -half, 0.0), Vector3::X].map(|x| AnalyticSurface::Torus {
+        frame: frame(Point3::new(4.8, 3.3, -0.8), Vector3::Z, x),
+        major: 2.0,
+        minor: 0.8,
+    });
+    for r in [0.4_f64, 0.36, 0.2] {
+        // As far from the ring's own circle as the two are wide, 0.2 aside of it.
+        let (wide, aside) = (0.8 + r, 0.6 - r);
+        let height = (wide * wide - aside * aside).sqrt() - 0.8;
+        let rod = AnalyticSurface::Cylinder {
+            frame: frame(
+                Point3::new(6.8 - aside, -3.3, height),
+                Vector3::Y,
+                Vector3::X,
+            ),
+            radius: r,
+        };
+        let node = Point3::new(
+            6.8 - aside * 0.8 / wide,
+            3.3,
+            -0.8 + (height + 0.8) * 0.8 / wide,
+        );
+        for ring in &rings {
+            for past in [0.0418, 0.3] {
+                let lo = Point3::new(node.x - 0.0418, 0.4933, node.z - 0.0418);
+                let hi = Point3::new(7.0418, 3.3 + past, height + 0.0418);
+                let what = format!("{r} {past}");
+                let found =
+                    crate::operations::boolean_general::ssi::solve::intersect(ring, &rod, lo, hi);
+                let found = found.unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(found.nodes.len(), 1, "{what}");
+                assert!(found.nodes[0].distance(&node) < 1e-6, "{what}");
+                for b in &found.branches {
+                    let (from, to) = b.domain();
+                    for i in 0..=20 {
+                        let p = b.position(from + (to - from) * f64::from(i) / 20.0);
+                        assert!(ring.distance(p) < 1e-7 && rod.distance(p) < 1e-7, "{what}");
+                    }
+                }
+                assert!(found.branches.len() >= 2, "{what}");
+            }
+        }
+    }
 }

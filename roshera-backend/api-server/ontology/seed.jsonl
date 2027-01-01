@@ -93,6 +93,7 @@
 {"type":"Tool","data":{"name":"guidance_review","bench":"drawing","effects":"read"}}
 {"type":"Tool","data":{"name":"guidance_status","bench":"drawing","effects":"read"}}
 {"type":"Tool","data":{"name":"guide_attention","bench":"core","effects":"additive"}}
+{"type":"Tool","data":{"name":"height_field","bench":"core","effects":"additive"}}
 {"type":"Tool","data":{"name":"import_step","bench":"core","effects":"additive"}}
 {"type":"Tool","data":{"name":"invoke","bench":"meta","effects":"changes"}}
 {"type":"Tool","data":{"name":"iso286_limits","bench":"drawing","effects":"read"}}
@@ -121,6 +122,7 @@
 {"type":"Tool","data":{"name":"part_rename","bench":"core","effects":"changes"}}
 {"type":"Tool","data":{"name":"part_target_amend","bench":"core","effects":"changes"}}
 {"type":"Tool","data":{"name":"part_target_declare","bench":"core","effects":"changes"}}
+{"type":"Tool","data":{"name":"path_sweep","bench":"core","effects":"additive"}}
 {"type":"Tool","data":{"name":"plane_from_face","bench":"sketch","effects":"read"}}
 {"type":"Tool","data":{"name":"point_query","bench":"analysis","effects":"read"}}
 {"type":"Tool","data":{"name":"propose_labels","bench":"labels","effects":"additive"}}
@@ -141,6 +143,7 @@
 {"type":"Tool","data":{"name":"region_query","bench":"analysis","effects":"read"}}
 {"type":"Tool","data":{"name":"render_part","bench":"core","effects":"read"}}
 {"type":"Tool","data":{"name":"revolve","bench":"core","effects":"additive"}}
+{"type":"Tool","data":{"name":"scaled_loft","bench":"core","effects":"additive"}}
 {"type":"Tool","data":{"name":"scene_view","bench":"core","effects":"read"}}
 {"type":"Tool","data":{"name":"section_view","bench":"core","effects":"read"}}
 {"type":"Tool","data":{"name":"select_edge","bench":"core","effects":"read"}}

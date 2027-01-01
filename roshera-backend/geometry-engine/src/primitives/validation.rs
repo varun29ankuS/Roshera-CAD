@@ -111,6 +111,11 @@ pub enum ValidationError {
         message: String,
         location: EntityLocation,
     },
+    /// An edge's curve that ends short of the edge's vertex
+    EdgeShort {
+        message: String,
+        location: EntityLocation,
+    },
     /// Orientation error
     OrientationError {
         message: String,
@@ -153,6 +158,7 @@ impl ValidationError {
         match self {
             ValidationError::TopologyError { location, .. }
             | ValidationError::GeometryError { location, .. }
+            | ValidationError::EdgeShort { location, .. }
             | ValidationError::OrientationError { location, .. }
             | ValidationError::ConnectivityError { location, .. } => location.solid_id,
             ValidationError::MissingEntity { .. }
@@ -173,6 +179,7 @@ impl ValidationError {
         match self {
             ValidationError::TopologyError { location, .. }
             | ValidationError::GeometryError { location, .. }
+            | ValidationError::EdgeShort { location, .. }
             | ValidationError::OrientationError { location, .. }
             | ValidationError::ConnectivityError { location, .. } => Some(location),
             ValidationError::MissingEntity { .. }
@@ -191,6 +198,7 @@ impl ValidationError {
         match self {
             ValidationError::TopologyError { location, .. }
             | ValidationError::GeometryError { location, .. }
+            | ValidationError::EdgeShort { location, .. }
             | ValidationError::OrientationError { location, .. }
             | ValidationError::ConnectivityError { location, .. } => Some(location),
             ValidationError::MissingEntity { .. }
@@ -1048,6 +1056,42 @@ impl ParallelValidator {
                                 message: format!(
                                     "edge {edge_id} lies {max_off:.3e} off face {face_id}'s {} surface",
                                     surface.type_name()
+                                ),
+                            });
+                        }
+                        // The curve goes from the edge's one vertex to its other. A
+                        // closed edge's vertex may lie anywhere along it.
+                        let short = if edge.start_vertex == edge.end_vertex {
+                            0.0
+                        } else {
+                            [(edge.start_vertex, 0.0), (edge.end_vertex, 1.0)]
+                                .into_iter()
+                                .filter_map(|(v, t)| {
+                                    let v = model.vertices.get(v)?;
+                                    let end = edge.evaluate(t, &model.curves).ok()?;
+                                    let own = if v.tolerance.is_finite() {
+                                        v.tolerance
+                                    } else {
+                                        0.0
+                                    };
+                                    let off = end.distance(&v.point());
+                                    (off > FITTED * tolerance.distance().max(edge_tol).max(own))
+                                        .then_some(off)
+                                })
+                                .fold(0.0_f64, f64::max)
+                        };
+                        if short > 0.0 {
+                            errs.push(ValidationError::EdgeShort {
+                                location: EntityLocation {
+                                    solid_id: None,
+                                    shell_id: None,
+                                    face_id: Some(face_id),
+                                    loop_id: Some(loop_id),
+                                    edge_id: Some(edge_id),
+                                    vertex_id: None,
+                                },
+                                message: format!(
+                                    "edge {edge_id}'s curve ends {short:.3e} short of its vertex"
                                 ),
                             });
                         }
@@ -2810,6 +2854,10 @@ fn orientation_err(
 /// and cross.
 const FAITHFUL_PROJECTION_MIN_COS: f64 = 0.2;
 
+/// How many times its tolerance an edge's curve may end from its vertex: a curve
+/// fitted through points does not end on them exactly.
+const FITTED: f64 = 100.0;
+
 /// The unit surface normal of `face`'s surface (raw, before the face's sense)
 /// at up to 24 points round the loop outline `polygon`; empty when it cannot
 /// be measured, which leaves the geometric check as it always was.
@@ -3378,7 +3426,8 @@ impl std::fmt::Display for ValidationError {
             ValidationError::TopologyError { message, location } => {
                 write!(f, "Topology error at {:?}: {}", location, message)
             }
-            ValidationError::GeometryError { message, location } => {
+            ValidationError::GeometryError { message, location }
+            | ValidationError::EdgeShort { message, location } => {
                 write!(f, "Geometry error at {:?}: {}", location, message)
             }
             ValidationError::OrientationError { message, location } => {

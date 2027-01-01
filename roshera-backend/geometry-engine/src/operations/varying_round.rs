@@ -30,6 +30,9 @@ pub(super) struct Course<'a> {
     pub at: &'a dyn Fn(f64) -> f64,
     /// Where, inside the edge, its rate of change jumps.
     pub bends: Vec<f64>,
+    /// The part of the tolerance the fitted surface stays within, where another
+    /// blend is to go on from it smoothly.
+    pub close: f64,
 }
 
 /// A blend face's surface and borders before it goes into the model.
@@ -356,7 +359,7 @@ fn stretch(
                 off = off.max(tried.point_at(s.at, v).map_err(numeric)?.distance(&foot));
             }
         }
-        if off <= tol.distance() {
+        if off <= tol.distance() * course.close {
             return Ok(all);
         }
     }

@@ -34,7 +34,7 @@
 
 use std::f64::consts::{PI, TAU};
 
-use super::ruled::{GeneratorsTorus, Ruling};
+use super::ruled::{Elbow, GeneratorsTorus, Ruling};
 use super::{tangent_at, Curves, RawCurve, Ssi, SsiCurve};
 use crate::math::{BBox, Matrix4, Point3, Vector3};
 use crate::operations::boolean_general::error::GeneralSsiError;
@@ -78,6 +78,7 @@ pub(crate) enum Swept {
     MerSph(MeridiansSphere),
     Ruled(Ruling),
     GenTorus(GeneratorsTorus),
+    Elbow(Elbow),
 }
 
 impl Swept {
@@ -91,6 +92,7 @@ impl Swept {
             Swept::MerSph(f) => f.chord_t(th),
             Swept::Ruled(f) => f.chord_t(th),
             Swept::GenTorus(f) => f.chord_t(th),
+            Swept::Elbow(f) => f.chord_t(th),
         }
     }
 
@@ -114,6 +116,7 @@ impl Swept {
             Swept::MerSph(f) => Swept::MerSph(f.transformed(m, k)?),
             Swept::Ruled(f) => Swept::Ruled(f.transformed(m, k)),
             Swept::GenTorus(f) => Swept::GenTorus(f.transformed(m, k)),
+            Swept::Elbow(f) => Swept::Elbow(f.transformed(m, k)),
         })
     }
 

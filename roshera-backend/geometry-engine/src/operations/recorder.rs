@@ -1560,6 +1560,14 @@ mod tests {
             // `sections: Vec<Vec<Point3>>` — raw point rings, not model
             // entities, so there is nothing to reference.
             "nurbs_loft",
+            // `operations/height_field.rs` — its corner, axes, size, knots and
+            // heights are all in its parameters: it consumes no model entity.
+            "height_field",
+            // `operations/scaled_loft.rs`, `operations/path_sweep.rs` — the outline,
+            // the path and the sizes are all in their parameters: they consume no
+            // model entity.
+            "scaled_loft",
+            "path_sweep",
             // `operations/thread.rs` — a thread swept from its own profile,
             // axis, rise and turns, all in its parameters: it consumes no
             // model entity.

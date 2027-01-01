@@ -157,6 +157,10 @@ fn schedule_sample(schedule: &BlendRadius, t: f64) -> f64 {
             let t_c = t.clamp(0.0, 1.0);
             start + (end - start) * t_c
         }
+        BlendRadius::Eased { start, end } => {
+            let t_c = t.clamp(0.0, 1.0);
+            start + (end - start) * t_c * t_c * (3.0 - 2.0 * t_c)
+        }
         BlendRadius::Variable(samples) => {
             assert!(!samples.is_empty(), "variable schedule must be non-empty");
             let n = samples.len();

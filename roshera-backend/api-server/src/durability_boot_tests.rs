@@ -5028,6 +5028,87 @@ async fn nurbs_loft_document_survives_restart() {
     assert_volumes_match(&volumes_before, &kernel_volumes(&state2).await);
 }
 
+/// A height field is rebuilt from its own record after a restart, and a later
+/// step on it still finds it.
+#[tokio::test]
+async fn height_field_document_survives_restart() {
+    let path = temp_db_path();
+    let (total, fp_before, volumes_before) = {
+        let state = build_state(open_db(&path).await, true).await;
+        let (s, body) = dispatch(
+            &state,
+            post(
+                "/api/geometry/height_field",
+                json!({
+                    "origin": [3.0, -2.0, 1.0],
+                    "x_axis": [0.0, 1.0, 0.0],
+                    "y_axis": [0.0, 0.0, 1.0],
+                    "size": [20.0, 12.0],
+                    "heights": [[5.0, 6.0, 5.0], [6.0, 8.0, 6.5], [5.0, 6.5, 5.0]],
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "body = {body}");
+        let part = body["object"]["id"].as_str().expect("uuid").to_string();
+        let (s, body) = dispatch(
+            &state,
+            post(
+                "/api/geometry/transform",
+                json!({ "object": part, "translation": [1.0, 2.0, 3.0] }),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "body = {body}");
+        (
+            flush_and_count(&state).await,
+            geom_fingerprint(&state).await,
+            kernel_volumes(&state).await,
+        )
+    };
+    let state2 = build_state(open_db(&path).await, true).await;
+    assert_full_replay(&state2, total, 1, fp_before).await;
+    assert_volumes_match(&volumes_before, &kernel_volumes(&state2).await);
+}
+
+/// A scaled loft and a sweep along a path are rebuilt from their own records
+/// after a restart.
+#[tokio::test]
+async fn scaled_loft_and_path_sweep_survive_restart() {
+    let path = temp_db_path();
+    let (total, fp_before, volumes_before) = {
+        let state = build_state(open_db(&path).await, true).await;
+        for (route, body) in [
+            (
+                "/api/geometry/scaled_loft",
+                json!({
+                    "outer": [{ "kind": "circle", "center": [1.0, 0.5], "radius": 4.0 }],
+                    "height": 7.0, "scale": 0.6, "origin": [3.0, -2.0, 1.0],
+                }),
+            ),
+            (
+                "/api/geometry/path_sweep",
+                json!({
+                    "outer": [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]],
+                    "path": { "control_points": [[30, 0, 0], [30, 0, 5], [33, 0, 9], [38, 0, 9]] },
+                    "twist_deg": 30.0,
+                }),
+            ),
+        ] {
+            let (s, body) = dispatch(&state, post(route, body)).await;
+            assert_eq!(s, StatusCode::OK, "body = {body}");
+        }
+        (
+            flush_and_count(&state).await,
+            geom_fingerprint(&state).await,
+            kernel_volumes(&state).await,
+        )
+    };
+    let state2 = build_state(open_db(&path).await, true).await;
+    assert_full_replay(&state2, total, 2, fp_before).await;
+    assert_volumes_match(&volumes_before, &kernel_volumes(&state2).await);
+}
+
 /// `POST /api/geometry/extrude` (the one-shot polygon extrude). At BASE it
 /// recorded only the kernel's `extrude_face` on the TRANSIENT profile face it
 /// built, so the reboot quarantined at it. It now records the polygon

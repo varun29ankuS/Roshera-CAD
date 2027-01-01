@@ -19,8 +19,10 @@
 //! 3. **Touches.** Cells left at the floor hold a tangency. Where the critical
 //!    point of `φ` in them is a strict extreme over all of them, at a value of
 //!    zero to [`EXACT`], the surfaces touch at that point alone: a touch,
-//!    proved. Anything else (two branches crossing at a node, surfaces
-//!    tangent along a curve, a branch through an apex) is refused.
+//!    proved. Where it is a saddle at a value that parts its two branches by
+//!    no more than [`tol::BAND`], they cross there: a node, and each of its
+//!    four arms is walked up to it. Anything else (surfaces tangent along a
+//!    curve, a branch through an apex) is refused.
 //!
 //! The first two follow what is known of implicit curves on a rectangle
 //! (Snyder, "Interval analysis for computer graphics", SIGGRAPH 1992, whose
@@ -33,7 +35,7 @@ use crate::math::{Point3, Vector2, Vector3};
 use crate::operations::boolean_general::carrier::{Carrier, Cell, Patch, Reach};
 use crate::operations::boolean_general::error::GeneralSsiError;
 use crate::operations::boolean_general::guide::{
-    both, prove, rounding, size, step_across, Pair, Span, Station,
+    both, join, prove, rounding, size, step_across, Pair, Span, Station,
 };
 use crate::operations::boolean_general::solved::SolvedBranch;
 use crate::operations::boolean_general::surface::AnalyticSurface;
@@ -70,6 +72,9 @@ pub struct Found {
     pub branches: Vec<SolvedBranch>,
     /// The points where the surfaces touch and no branch passes.
     pub touching: Vec<Point3>,
+    /// The points where the surfaces are tangent and two branches cross: the
+    /// arms end within [`tol::BAND`] of them.
+    pub nodes: Vec<Point3>,
     /// Whether they come so near touching somewhere that a caller should check
     /// what it makes of them.
     pub near: bool,
@@ -93,6 +98,25 @@ struct Search<'a> {
 
 /// A point where `φ` vanishes on a cell's edge, and its image on the map.
 type Root = (Point3, Vector2, Vector2);
+
+/// What tight cells hold.
+enum Tangency {
+    /// The surfaces touch at this point alone.
+    Touch(Point3),
+    /// Two branches cross at it.
+    Node(Point3),
+}
+
+/// What a search finds.
+#[derive(Default)]
+struct Searched {
+    /// The roots that reach every branch.
+    roots: Vec<Root>,
+    touching: Vec<Point3>,
+    nodes: Vec<Point3>,
+    /// Whether the surfaces all but touch somewhere.
+    near: bool,
+}
 
 impl Search<'_> {
     /// `φ` over a cell whose middle is `s` and whose image keeps within `r` of
@@ -331,15 +355,17 @@ impl Search<'_> {
         None
     }
 
-    /// The touch the tight cells about `first`'s critical point hold, taken
-    /// out of `tight`; `None` where it is not proved.
+    /// The touch or the node the tight cells about `first`'s critical point
+    /// hold, taken out of `tight`; `None` where neither is proved.
     ///
     /// Over the cells' hull, in `a = su·δu`, `b = sv·δv` with `m = max(|a|, |b|)`
     /// from the critical point: `|φ − φ* − ½Q(a, b)| ≤ K·m³/6` with `K` from the
     /// third derivatives, and `|Q| ≥ λ·m²`. Where `λ > K·m` at the hull's `m`,
     /// `φ − φ*` keeps `Q`'s sign and is at least `λm²/3` in size, so `φ` with
-    /// `|φ*| ≤ EXACT` vanishes only within `√(3·EXACT/λ)` of the point.
-    fn touch(&self, tight: &mut Vec<(Cell, Vector2)>) -> Option<Point3> {
+    /// `|φ*| ≤ EXACT` vanishes only within `√(3·EXACT/λ)` of the point where `Q`
+    /// has one sign. Where it has both, `φ = φ*` is two arcs that cross at the
+    /// point and nothing else in the hull, and `φ = 0` lies `√(2|φ*|/λ)` from them.
+    fn tangency(&self, tight: &mut Vec<(Cell, Vector2)>) -> Option<Tangency> {
         let &(first, near) = tight.last()?;
         let (z, value, h, s) = self.critical(first.mid(), near)?;
         if value.abs() > EXACT {
@@ -375,17 +401,23 @@ impl Search<'_> {
             h[2] / (r0.sv * r0.sv),
         ];
         let (half, det) = (0.5 * (q[0] + q[2]), q[0] * q[2] - q[1] * q[1]);
-        let least = det / (half.abs() + (half * half - det).max(0.0).sqrt());
-        if !(det > 0.0 && least > k * m) {
+        let least = det.abs() / (half.abs() + (half * half - det).max(0.0).sqrt());
+        if !(det != 0.0 && least > k * m) {
             return None;
         }
+        let found = if det > 0.0 {
+            Tangency::Touch(s)
+        } else if (2.0 * value.abs() / least).sqrt() <= tol::BAND {
+            Tangency::Node(s)
+        } else {
+            return None;
+        };
         *tight = left;
-        Some(s)
+        Some(found)
     }
 
-    /// The roots that reach every branch, the touches, and whether the
-    /// surfaces all but touch somewhere.
-    fn run(&self, lo: Point3, hi: Point3) -> Result<(Vec<Root>, Vec<Point3>, bool)> {
+    /// Searches the box from `lo` to `hi`.
+    fn run(&self, lo: Point3, hi: Point3) -> Result<Searched> {
         let diag = (hi - lo).magnitude();
         let (floor, margin) = (FLOOR * diag, MARGIN * diag);
         let start = Vector2::ZERO;
@@ -464,16 +496,24 @@ impl Search<'_> {
                 stack.extend(parts(c.v, cut_v).into_iter().map(|v| (Cell { u, v }, next)));
             }
         }
-        let mut touching: Vec<Point3> = Vec::new();
+        let (mut touching, mut nodes): (Vec<Point3>, Vec<Point3>) = (Vec::new(), Vec::new());
         while !tight.is_empty() {
-            let p = self.touch(&mut tight).ok_or(TANGENT)?;
+            let (known, p) = match self.tangency(&mut tight).ok_or(TANGENT)? {
+                Tangency::Touch(p) => (&mut touching, p),
+                Tangency::Node(p) => (&mut nodes, p),
+            };
             // One on the map's seam is held by cells on both its sides.
-            if touching.iter().all(|q| q.distance(&p) > tol::LINEAR) {
-                touching.push(p);
+            if known.iter().all(|q| q.distance(&p) > tol::LINEAR) {
+                known.push(p);
             }
         }
-        near |= !touching.is_empty();
-        Ok((roots, touching, near))
+        near |= !(touching.is_empty() && nodes.is_empty());
+        Ok(Searched {
+            roots,
+            touching,
+            nodes,
+            near,
+        })
     }
 }
 
@@ -526,11 +566,12 @@ fn ahead(pair: &Pair, from: &Station, h: f64) -> Option<Station> {
 }
 
 /// A branch walked from a station: the stations after it, the span to each,
-/// and whether the last span closes on it.
+/// and whether the last span closes on it. It ends at a node.
 fn walk(
     pair: &Pair,
     from: &Station,
     (lo, hi): (Point3, Point3),
+    nodes: &[Point3],
 ) -> Result<(Vec<Station>, Vec<Span>, bool)> {
     let diag = (hi - lo).magnitude();
     let least = FLOOR * 1e-2 * diag;
@@ -553,7 +594,34 @@ fn walk(
             }
             h *= 0.6;
         }
+        let at_node = |p: Point3, near: f64| nodes.iter().any(|n| n.distance(&p) <= near);
         let Some((q, span)) = found else {
+            if at_node(p.at, tol::BAND) {
+                return Ok((stations, spans, false));
+            }
+            // Close by a node rounding hides where the branch is, and the way there is
+            // straight: from the last station that is far enough off to be sure of.
+            for i in (0..=stations.len()).rev() {
+                let p = if i == 0 { *from } else { stations[i - 1] };
+                let rest = nodes.iter().map(|n| *n - p.at);
+                let ahead = rest.filter(|w| w.dot(&p.along) > 0.0);
+                let Some(w) = ahead.min_by(|a, b| a.magnitude().total_cmp(&b.magnitude())) else {
+                    break;
+                };
+                // Short of it: there the branch has no tangent.
+                let at = p.at + w * (1.0 - 0.25 * tol::BAND / w.magnitude());
+                let q = Station::at(pair, at, p.uv, Some(p.along));
+                if let Some((q, span)) = q.and_then(|q| Some((q, join(pair, &p, &q)?))) {
+                    stations.truncate(i);
+                    spans.truncate(i);
+                    stations.push(q);
+                    spans.push(span);
+                    return Ok((stations, spans, false));
+                }
+                if w.magnitude() > MARGIN * diag {
+                    break;
+                }
+            }
             return Err(LOST);
         };
         // Back at the start: inside this span's tube, or just past its end.
@@ -571,7 +639,9 @@ fn walk(
                 // On this branch, and a shorter span will reach it.
                 h = 0.5 * span.chord;
                 if h < least {
-                    return Err(LOST);
+                    return Err(GeneralSsiError::Unproved(
+                        "a branch comes back beside its start",
+                    ));
                 }
                 continue;
             }
@@ -586,7 +656,7 @@ fn walk(
             || q.at.y > hi.y
             || q.at.z > hi.z;
         let held = pair.iter().zip(q.uv).all(|(c, uv)| c.holds(uv));
-        if out || !held {
+        if out || !held || at_node(q.at, tol::LINEAR) {
             return Ok((stations, spans, false));
         }
         h = (h * 1.5).min(most);
@@ -598,8 +668,13 @@ fn walk(
 }
 
 /// The whole branch through a station.
-fn trace(pair: &Pair, from: Station, bounds: (Point3, Point3)) -> Result<SolvedBranch> {
-    let (after, spans, closed) = walk(pair, &from, bounds)?;
+fn trace(
+    pair: &Pair,
+    from: Station,
+    bounds: (Point3, Point3),
+    nodes: &[Point3],
+) -> Result<SolvedBranch> {
+    let (after, spans, closed) = walk(pair, &from, bounds, nodes)?;
     let (stations, spans) = if closed {
         (std::iter::once(from).chain(after).collect(), spans)
     } else {
@@ -607,10 +682,11 @@ fn trace(pair: &Pair, from: Station, bounds: (Point3, Point3)) -> Result<SolvedB
             along: -s.along,
             ..*s
         };
-        let (before, back, met) = walk(pair, &turned(&from), bounds)?;
+        let (before, back, met) = walk(pair, &turned(&from), bounds, nodes)?;
         if met {
-            // Closed one way round and not the other: not one branch.
-            return Err(LOST);
+            return Err(GeneralSsiError::Unproved(
+                "a branch closes one way round and not the other",
+            ));
         }
         let mut stations: Vec<Station> = before.iter().rev().map(turned).collect();
         stations.push(from);
@@ -623,7 +699,8 @@ fn trace(pair: &Pair, from: Station, bounds: (Point3, Point3)) -> Result<SolvedB
         all.extend(spans);
         (stations, all)
     };
-    SolvedBranch::new(pair.clone(), stations, spans, closed).ok_or(LOST)
+    let whole = SolvedBranch::new(pair.clone(), stations, spans, closed);
+    whole.ok_or(GeneralSsiError::Unproved("a branch has no span"))
 }
 
 /// The intersection of `a` and `b` inside the box from `lo` to `hi`, `patch`
@@ -648,13 +725,32 @@ pub fn intersect_carriers(
         other: b.as_ref(),
         size: size(&pair),
     };
-    let (roots, touching, near) = search.run(lo, hi)?;
+    let Searched {
+        mut roots,
+        touching,
+        nodes,
+        near,
+    } = search.run(lo, hi)?;
     let diag = (hi - lo).magnitude();
     let grown = Vector3::new(1.0, 1.0, 1.0) * (MARGIN * diag);
     let bounds = (lo - grown, hi + grown);
     let mut branches: Vec<SolvedBranch> = Vec::new();
+    // Beside a node rounding hides where a branch is, and none can be walked from there:
+    // it is, from the point on it farthest off.
+    let far = |p: &Point3| {
+        let all = nodes.iter().map(|n| n.distance(p));
+        all.fold(f64::INFINITY, f64::min)
+    };
+    roots.sort_by(|a, b| far(&b.0).total_cmp(&far(&a.0)));
     for (p, uv_a, uv_b) in roots {
-        let from = land(&pair, p, [uv_a, uv_b], MARGIN * diag).ok_or(LOST)?;
+        // Each arm of a node has others farther out.
+        if nodes.iter().any(|n| n.distance(&p) <= tol::BAND) {
+            continue;
+        }
+        let from = land(&pair, p, [uv_a, uv_b], MARGIN * diag);
+        let from = from.ok_or(GeneralSsiError::Unproved(
+            "a point found on both surfaces leads to no branch",
+        ))?;
         if branches.iter().any(|b| b.holds(from.at)) {
             continue;
         }
@@ -664,11 +760,12 @@ pub fn intersect_carriers(
                 limit: MAX_BRANCHES,
             });
         }
-        branches.push(trace(&pair, from, bounds)?);
+        branches.push(trace(&pair, from, bounds, &nodes)?);
     }
     Ok(Found {
         branches,
         touching,
+        nodes,
         near,
     })
 }

@@ -18,15 +18,19 @@
 // Reason: `lo`/`hi` corners and loops are indexed within lengths fixed here.
 #![allow(clippy::indexing_slicing)]
 
+use super::carrier::Carrier;
 use super::edge_curve::{EdgeCurve, Form};
 use super::error::GeneralBooleanError;
+use super::extruded::{strip, Extruded};
 use super::meridian::Meridian;
+use super::shared_border::Stand;
 use super::sheet::Sheet;
 use super::sheet_draw::Trimmed;
 use super::standoff::{self, Against};
 use super::surface::{AnalyticSurface, Frame};
 use super::tol;
 use super::turned::turned_clear;
+use super::turned_wall::TurnedWall;
 use crate::math::{Point3, Tolerance, Vector2, Vector3};
 use crate::primitives::boundary_mass_properties::{measure_face, FaceShare};
 use crate::primitives::curve::Curve;
@@ -34,7 +38,7 @@ use crate::primitives::face::FaceId;
 use crate::primitives::surface::{GeneralNurbsSurface, RuledSurface, Surface, SurfaceOfRevolution};
 use crate::primitives::topology_builder::BRepModel;
 use std::cell::{Cell, OnceCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub(crate) type Box3 = (Point3, Point3);
@@ -78,6 +82,21 @@ pub(crate) struct Sheeted {
     pub reversed: bool,
     /// How far each of its edges may stand off it.
     pub stands: HashMap<u32, f64>,
+    /// The face as a wall swept straight, where it is one: what crosses it is
+    /// then told in closed form.
+    pub swept: Option<Extruded>,
+    /// The face as a wall turned from a spline, where it is one.
+    pub turned: Option<TurnedWall>,
+    pub shares: Shares,
+}
+
+/// The faces of the other operand a sheet is proved to meet nowhere but along
+/// one of its own borders ([`super::shared_border`]), and their edges. Neither
+/// cuts it: the border is split where they meet it, as any edge is.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Shares {
+    pub faces: HashSet<FaceId>,
+    pub edges: HashSet<u32>,
 }
 
 /// The farthest an edge is taken to stand off its freeform face, in mm: what
@@ -595,6 +614,9 @@ pub(crate) fn take(
     // An edge between two of these faces is proved once against each other.
     let mut told: HashMap<FaceId, HashMap<u32, f64>> = HashMap::new();
     let mut cut = Vec::with_capacity(unread.len());
+    let walls: HashMap<FaceId, Extruded> = (unread.iter())
+        .filter_map(|f| Some((f.id, wall(model, f.id)?)))
+        .collect();
     for (f, (_, _, why)) in unread.iter().zip(&refused) {
         let mut near = Vec::new();
         for other in read.iter().chain(&unread).filter(|o| o.side != f.side) {
@@ -606,7 +628,7 @@ pub(crate) fn take(
         cut.push(if near.is_empty() {
             None
         } else {
-            Some(sheeted(model, f, &near).ok_or_else(|| why.clone())?)
+            Some(sheeted(model, f, &near, read, &walls).ok_or_else(|| why.clone())?)
         });
     }
     use rayon::prelude::*;
@@ -627,6 +649,9 @@ pub(crate) fn take(
                 sheet: Arc::new(p.sheet),
                 reversed: p.reversed,
                 stands: p.stands,
+                swept: p.swept,
+                turned: p.turned,
+                shares: p.shares,
             }),
         }
     }
@@ -639,6 +664,15 @@ struct Patched {
     sheet: Sheet,
     reversed: bool,
     stands: HashMap<u32, f64>,
+    swept: Option<Extruded>,
+    turned: Option<TurnedWall>,
+    shares: Shares,
+}
+
+/// Face `id` as a wall swept straight from a spline, where it is one.
+fn wall(model: &BRepModel, id: FaceId) -> Option<Extruded> {
+    let surface = model.surfaces.get(model.faces.get(id)?.surface_id)?;
+    Extruded::read(surface.as_any().downcast_ref::<RuledSurface>()?)
 }
 
 /// How near a patch its own edges, which stand `stands` off it, leave room
@@ -659,33 +693,105 @@ fn straight_way(model: &BRepModel, eid: u32) -> Option<(Point3, Point3)> {
 pub(crate) fn cuts_a_sheet(surface: &AnalyticSurface) -> bool {
     matches!(
         surface,
-        AnalyticSurface::Plane { .. } | AnalyticSurface::Cylinder { .. }
+        AnalyticSurface::Plane { .. }
+            | AnalyticSurface::Cylinder { .. }
+            | AnalyticSurface::Cone { .. }
+            | AnalyticSurface::Sphere { .. }
     )
 }
 
+/// The patch a face's surface is, or is exactly written as; with it the wall
+/// it is, where it was turned.
+pub(crate) fn patched(surface: &dyn Surface) -> Option<(Sheet, Option<TurnedWall>)> {
+    let any = surface.as_any();
+    if let Some(s) = any.downcast_ref::<SurfaceOfRevolution>() {
+        let wall = TurnedWall::read(s)?;
+        return Some((wall.sheet()?, Some(wall)));
+    }
+    let sheet = match any.downcast_ref::<GeneralNurbsSurface>() {
+        Some(s) => Sheet::new(&s.nurbs),
+        None => Sheet::new(&strip(any.downcast_ref::<RuledSurface>()?)?),
+    };
+    Some((sheet.ok()?, None))
+}
+
+/// Where the edge from `ends[0]` to `ends[1]` along `curve` passes through
+/// `sheet`: a straight one by the ray, any by its shadow where the face is a
+/// wall swept straight, and nowhere where a round one stands off it all along.
+/// `None` where that is not certain.
+pub(crate) fn passes(
+    (sheet, swept): (&Sheet, Option<&Extruded>),
+    (curve, range): (&dyn Curve, (f64, f64)),
+    straight: Option<(Point3, Point3)>,
+    room: f64,
+) -> Option<Vec<Point3>> {
+    straight
+        .and_then(|(a, b)| sheet.passed(a, b, room))
+        .or_else(|| swept?.passed(curve, range))
+        .or_else(|| stands_off(sheet, curve, range, room).then(Vec::new))
+}
+
+/// Whether the circle or ellipse `curve` is proved to stay more than `room`
+/// off `sheet` over `range`: a ball about the middle of each of its arcs, which
+/// holds the arc, does. On `c + u·cos θ + v·sin θ` a point moves by at most
+/// `|u| + |v|` a radian.
+fn stands_off(sheet: &Sheet, curve: &dyn Curve, range: (f64, f64), room: f64) -> bool {
+    const ARCS: usize = 64;
+    let Ok(Form::Trig(t)) = EdgeCurve::read(curve).map(|c| c.form) else {
+        return false;
+    };
+    let (from, to) = (t.angle(range.0), t.angle(range.1));
+    let arc = (to - from) / ARCS as f64;
+    let ball = (t.u.magnitude() + t.v.magnitude()) * 0.5 * arc.abs() + room;
+    (0..ARCS).all(|k| {
+        let mid = t.at_angle(from + arc * (k as f64 + 0.5));
+        Carrier::clear(sheet, mid, ball, Vector2::ZERO)
+    })
+}
+
 /// Face `f` as a sheet the faces `near` it cut: a smooth spline patch that
-/// does not close on itself, near nothing but planes and cylinders, whose
-/// edges are clear of it or go straight through.
-fn sheeted(model: &BRepModel, f: &Beside, near: &[&Beside]) -> Option<Patched> {
+/// does not close on itself but by going round, near nothing but what
+/// [`cuts_a_sheet`], or as one of the `walls` near nothing else but walls swept
+/// the same way, whose edges are clear of it or go through where that is told.
+fn sheeted(
+    model: &BRepModel,
+    f: &Beside,
+    near: &[&Beside],
+    read: &[Beside],
+    walls: &HashMap<FaceId, Extruded>,
+) -> Option<Patched> {
     let face = model.faces.get(f.id)?;
     let surface = model.surfaces.get(face.surface_id)?;
-    let spline = &surface
-        .as_any()
-        .downcast_ref::<GeneralNurbsSurface>()?
-        .nurbs;
-    let sheet = Sheet::new(spline).ok()?;
+    let (sheet, turned) = patched(surface)?;
     // Its own edges are as near the patch as they stand off it.
     let stands = stands(model, &face_edges(model, f.id)?, &sheet)?;
     let room = room_beside(&stands);
+    // An edge that stands off the wall is not where the closed forms say.
+    let swept = (walls.get(&f.id)).filter(|_| stands.values().all(|off| *off <= tol::BAND));
     let pad = Vector3::new(room, room, room);
+    // A wall swept straight tells what crosses it in closed form.
+    let shares = if swept.is_none() {
+        shares(model, f, surface, &stands, near, read)
+    } else {
+        Shares::default()
+    };
     for other in near {
-        let cuts = other.on.as_ref().is_some_and(cuts_a_sheet);
+        if shares.faces.contains(&other.id) {
+            continue;
+        }
+        let cuts = other.on.as_ref().is_some_and(cuts_a_sheet)
+            || swept.is_some_and(|w| walls.get(&other.id).is_some_and(|o| w.beside(o)))
+            || (turned.as_ref().zip(other.on.as_ref())).is_some_and(|(w, s)| w.shares_its_axis(s));
         let edges = face_edges(model, other.id)?;
         let off = |&e: &u32| {
-            edge_box(model, e).is_some_and(|bb| {
-                let padded = (bb.0 - pad, bb.1 + pad);
-                clear(&bb, &f.bbox) || sheet.stays_out(&padded)
-            }) || straight_way(model, e).is_some_and(|(a, b)| sheet.passed(a, b, room).is_some())
+            shares.edges.contains(&e)
+                || edge_box(model, e).is_some_and(|bb| {
+                    let padded = (bb.0 - pad, bb.1 + pad);
+                    clear(&bb, &f.bbox) || sheet.stays_out(&padded)
+                })
+                || edge_curve(model, e).is_ok_and(|run| {
+                    passes((&sheet, swept), run, straight_way(model, e), room).is_some()
+                })
         };
         if !(cuts && edges.iter().all(off)) {
             return None;
@@ -697,7 +803,67 @@ fn sheeted(model: &BRepModel, f: &Beside, near: &[&Beside]) -> Option<Patched> {
         sheet,
         reversed,
         stands,
+        swept: swept.cloned(),
+        turned,
+        shares,
     })
+}
+
+/// Which of the faces `near` face `f`, on the spline `surface`, is proved to
+/// meet along a border of its own and nowhere else. The planes tried are those
+/// of the faces across its own edges, so that a border told of has a flat face
+/// on its other side, whose cuts say where the border runs on the other
+/// operand.
+fn shares(
+    model: &BRepModel,
+    f: &Beside,
+    surface: &dyn Surface,
+    stands: &HashMap<u32, f64>,
+    near: &[&Beside],
+    read: &[Beside],
+) -> Shares {
+    let mut out = Shares::default();
+    let any = surface.as_any();
+    let ruled = any.downcast_ref::<RuledSurface>().and_then(strip);
+    let Some(patch) =
+        (any.downcast_ref::<GeneralNurbsSurface>().map(|s| &s.nurbs)).or(ruled.as_ref())
+    else {
+        return out;
+    };
+    // An edge that stands off the patch is not the border the proof is of.
+    if stands.values().any(|off| *off > tol::BAND) {
+        return out;
+    }
+    let own: HashSet<u32> = stands.keys().copied().collect();
+    for on in read.iter().filter(|o| o.side == f.side) {
+        let beside = || Some(face_edges(model, on.id)?.iter().any(|e| own.contains(e)));
+        if beside() != Some(true) {
+            continue;
+        }
+        let Some(stand) = on.on.as_ref().and_then(|p| Stand::of(patch, p)) else {
+            continue;
+        };
+        for other in near {
+            if out.faces.contains(&other.id) {
+                continue;
+            }
+            let Some(edges) = face_edges(model, other.id) else {
+                continue;
+            };
+            // A flat face lies between its edges; any other in its box.
+            let flat = matches!(other.on, Some(AnalyticSurface::Plane { .. }));
+            let round = || {
+                edges.iter().all(|&e| {
+                    edge_curve(model, e).is_ok_and(|(c, range)| stand.hides_curve(c, range))
+                })
+            };
+            if stand.hides_box(other.bbox) || flat && round() {
+                out.faces.insert(other.id);
+                out.edges.extend(edges);
+            }
+        }
+    }
+    out
 }
 
 /// Whether two opposite sides of the patch meet anywhere between their ends:
@@ -710,8 +876,9 @@ fn closes(sheet: &Sheet) -> bool {
         let along = |(lo, hi): (f64, f64)| lo + (hi - lo) * k as f64 / TRIES as f64;
         let (u, v) = (along(d.u), along(d.v));
         let met = |a: Vector2, b: Vector2| sheet.point(a).distance(&sheet.point(b)) <= CLEAR;
+        // One that goes round is drawn round.
         met(Vector2::new(d.u.0, v), Vector2::new(d.u.1, v))
-            || met(Vector2::new(u, d.v.0), Vector2::new(u, d.v.1))
+            || !sheet.goes_round() && met(Vector2::new(u, d.v.0), Vector2::new(u, d.v.1))
     })
 }
 

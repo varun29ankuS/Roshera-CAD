@@ -13,8 +13,8 @@ use crate::math::spline_fit::interpolate;
 use crate::math::{MathError, MathResult, Matrix4, Point3, Tolerance, Vector3};
 use crate::primitives::curve::{Curve, Line, NurbsCurve};
 use crate::primitives::surface::{
-    spline_breakpoints, spline_partials, Cylinder, Surface, SurfaceIntersectionResult,
-    SurfacePoint, SurfaceType,
+    spline_breakpoints, spline_normal, spline_partials, Cylinder, Surface,
+    SurfaceIntersectionResult, SurfacePoint, SurfaceType,
 };
 use std::any::Any;
 
@@ -96,6 +96,35 @@ fn newton_closest_point(
         let sp_dv = surface.point_at(u, v_probe)?;
         let dpos_du = (sp_du - sp) / (u_probe - u);
         let dpos_dv = (sp_dv - sp) / (v_probe - v);
+        // Both ways at once, a parameter that would leave its range held where it
+        // is; where that is no nearer, each way by itself and half as far.
+        let (p, q) = (diff.dot(&dpos_du), diff.dot(&dpos_dv));
+        let (a, b, c) = (
+            dpos_du.dot(&dpos_du),
+            dpos_du.dot(&dpos_dv),
+            dpos_dv.dot(&dpos_dv),
+        );
+        let u_held = (u <= u_min && p < 0.0) || (u >= u_max && p > 0.0);
+        let v_held = (v <= v_min && q < 0.0) || (v >= v_max && q > 0.0);
+        let whole = a * c - b * b;
+        let step = match (u_held, v_held) {
+            (false, false) if whole > 1e-12 * a * c => {
+                Some(((c * p - b * q) / whole, (a * q - b * p) / whole))
+            }
+            (true, false) if c > 0.0 => Some((0.0, q / c)),
+            (false, true) if a > 0.0 => Some((p / a, 0.0)),
+            _ => None,
+        };
+        if let Some((du, dv)) = step {
+            let next = ((u + du).clamp(u_min, u_max), (v + dv).clamp(v_min, v_max));
+            if next == (u, v) {
+                break;
+            }
+            if (*point - surface.point_at(next.0, next.1)?).magnitude() < dist {
+                (u, v) = next;
+                continue;
+            }
+        }
         let du_step = diff.dot(&dpos_du) / dpos_du.dot(&dpos_du).max(1e-30);
         let dv_step = diff.dot(&dpos_dv) / dpos_dv.dot(&dpos_dv).max(1e-30);
         u = (u + du_step * 0.5).clamp(u_min, u_max);
@@ -247,7 +276,7 @@ impl CylindricalFillet {
     ///
     /// `Self::new` runs a 20-sample loop to recover the (z, x, y) frame
     /// at each station. For the analytic dispatch arms
-    /// (`AnalyticPlanePlane`, `AnalyticCylCylCoaxial`) the spine is an
+    /// (`AnalyticPlanePlane`, `AnalyticParallelWalls`) the spine is an
     /// exact [`Line`] and the contact curves are themselves analytic-
     /// exact: the frame is **constant along u** by construction, so
     /// resampling 20 times computes the same closed-form frame 20
@@ -1468,11 +1497,8 @@ impl Surface for VariableRadiusFillet {
                     None
                 }
             })
-            .ok_or_else(|| {
-                MathError::InvalidParameter(format!(
-                    "NURBS surface degenerate at (u={u}, v={v}) — du×dv has zero length"
-                ))
-            })?;
+            // Where its two contacts come together it ends in a point.
+            .map_or_else(|| spline_normal(&self.nurbs, u, v), Ok)?;
 
         // Second-order derivatives may legitimately be unavailable for
         // surfaces that are only C^1; in that case we degrade to flat
@@ -1551,7 +1577,13 @@ impl Surface for VariableRadiusFillet {
     }
 
     fn closest_point(&self, point: &Point3, tolerance: Tolerance) -> MathResult<(f64, f64)> {
-        newton_closest_point(self, point, tolerance)
+        #[cfg(test)]
+        crate::primitives::surface::GLOBAL_FOOTPOINT_SEARCHES.with(|n| n.set(n.get() + 1));
+        // Nearer than this is no nearer: far below any tolerance, and above the
+        // rounding of the points.
+        let slack = (1e-3 * tolerance.distance()).min(1e-9);
+        let (u, v, _) = self.nurbs.closest_point(point, slack);
+        Ok((u, v))
     }
 
     fn intersect(

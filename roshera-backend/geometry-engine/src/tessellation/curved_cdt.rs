@@ -405,6 +405,7 @@ pub(crate) fn project_loop_to_uv(
         &points_tol,
         (u_period, v_period),
     );
+    super::near_samples::part(surface, &points_3d, &mut points_uv);
     let flags: Vec<(bool, bool)> = points_uv.iter().map(|&(u, v)| collapsed(u, v)).collect();
     let free_u: Vec<bool> = flags.iter().map(|f| f.0).collect();
     let free_v: Vec<bool> = flags.iter().map(|f| f.1).collect();
@@ -893,6 +894,9 @@ fn march_footpoint(
 /// of it (mm) is accepted without a global search. Far looser than any
 /// solver residual, far tighter than a wrong branch.
 const MARCH_ACCEPT: f64 = 1.0e-4;
+
+/// A place in a chart.
+pub(super) type UvPoint = (f64, f64);
 
 /// Compute the UV bbox of a polygon. Returns `None` for empty input
 /// so the caller can short-circuit with `Err(DegenerateLoop)`.

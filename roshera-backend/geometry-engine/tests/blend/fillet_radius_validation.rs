@@ -273,7 +273,9 @@ fn an_unmade_corner_is_refused_before_anything_changes() {
         fillet_type: FilletType::Constant(0.5),
         radius: 0.5,
         propagation: PropagationMode::None,
+        // As an event from before the two could be cut against each other.
         mixed_corner: geometry_engine::operations::mixed_corner::MixedCornerShape::Refuse,
+        ride_rims: false,
         ..Default::default()
     };
     let err = fillet_edges(&mut model, solid, vec![e1, e2], opts)

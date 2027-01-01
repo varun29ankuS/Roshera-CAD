@@ -10,9 +10,12 @@
 use std::f64::consts::TAU;
 use std::sync::Arc;
 
-use geometry_engine::math::{Matrix4, Point3, Tolerance, Vector2, Vector3};
+use geometry_engine::math::{BBox, Matrix4, Point3, Tolerance, Vector2, Vector3};
 use geometry_engine::operations::boolean_general::carrier::{Carrier, Cell, Patch};
 use geometry_engine::operations::boolean_general::ssi::solve::{intersect_carriers, Found};
+use geometry_engine::operations::boolean_general::ssi::{
+    intersect, BranchCurve, SurfaceIntersection,
+};
 use geometry_engine::operations::boolean_general::{AnalyticSurface as A, SolvedBranch};
 use geometry_engine::primitives::curve::Curve;
 
@@ -434,10 +437,10 @@ fn branches_a_hair_apart_are_kept_apart() {
     }
 }
 
-/// A touch at a point is told, proved; a node is refused, and so are
-/// surfaces tangent along a curve.
+/// A touch at a point is told, proved, and a node with the branches that cross
+/// there; surfaces tangent along a curve are refused.
 #[test]
-fn a_touch_is_told_and_a_node_is_refused() {
+fn a_touch_and_a_node_are_told() {
     // Refused where the tangency is found, not later by a branch lost at it.
     let tangent = |r: &Result<Found, String>| {
         r.as_ref()
@@ -449,19 +452,30 @@ fn a_touch_is_told_and_a_node_is_refused() {
     assert!(f.branches.is_empty() && f.near, "{f:?}");
     assert_eq!(f.touching.len(), 1);
     assert!(f.touching[0].distance(&Point3::new(8.0, 0.0, 0.0)) < 1e-9);
-    // Inside the tube's outermost point the two cross: a node.
-    let node = solve(
-        &ring,
-        &S::Rod(Point3::new(7.0, 0.0, 0.0), Vector3::Y, 1.0),
-        12.0,
-    );
-    assert!(tangent(&node), "{node:?}");
-    let node = solve(
-        &ring,
-        &S::Torus(Point3::new(6.0, 0.0, 0.0), tilt, 3.0, 1.0),
-        12.0,
-    );
-    assert!(tangent(&node), "{node:?}");
+    // Inside the tube's outermost point the two cross: a node, that four arms run to. The
+    // other ring's tube is by the innermost point as well.
+    for (other, at) in [
+        (
+            S::Rod(Point3::new(7.0, 0.0, 0.0), Vector3::Y, 1.0),
+            vec![8.0],
+        ),
+        (
+            S::Torus(Point3::new(6.0, 0.0, 0.0), tilt, 3.0, 1.0),
+            vec![8.0, 4.0],
+        ),
+    ] {
+        let f = solve(&ring, &other, 12.0).unwrap();
+        assert_eq!(f.nodes.len(), at.len(), "{:?}", f.nodes);
+        for at in at.into_iter().map(|x| Point3::new(x, 0.0, 0.0)) {
+            let there = f.nodes.iter().filter(|n| n.distance(&at) < 1e-6);
+            assert_eq!(there.count(), 1, "{:?}", f.nodes);
+            let ends = f.branches.iter().flat_map(|b| {
+                let (lo, hi) = b.domain();
+                [lo, hi].map(|t| b.evaluate(t).unwrap().position)
+            });
+            assert_eq!(ends.filter(|p| p.distance(&at) <= 1e-6).count(), 4);
+        }
+    }
     // Tangent along the outermost circle.
     let band = solve(&ring, &S::Rod(Point3::ORIGIN, Vector3::Z, 8.0), 12.0);
     assert!(tangent(&band), "{band:?}");
@@ -532,4 +546,85 @@ fn it_is_carried_cut_and_reversed_exactly() {
         })
         .sum();
     assert!((len - chords).abs() < 1e-6 * len, "{len} {chords}");
+}
+
+/// A rod as wide as a ring's tube with its axis in the ring's plane. Beside its nearest
+/// point `y` along the axis, `y² = (R − d)(R + d + 2r cos θ)` on one branch and
+/// `y² = (R + d)(R − d − 2r cos θ)` on the other.
+#[test]
+fn a_rod_that_runs_into_a_bend_of_its_own_width() {
+    let mut rng = Rng(77);
+    for turn in 0..60 {
+        let (small, big) = (rng.within(0.2, 1.0), rng.within(2.5, 6.0));
+        // On the centre circle, inside it and beyond it.
+        let d = match turn % 3 {
+            0 => big,
+            1 => big - rng.within(0.05, 1.9 * small),
+            _ => big + rng.within(0.05, 1.9 * small),
+        };
+        let (at, up) = (rng.vector(5.0), rng.direction());
+        let out = up.perpendicular().normalize().unwrap();
+        let along = up.cross(&out);
+        let at = Point3::ORIGIN + at;
+        let ring = S::Torus(at, up, big, small);
+        let slid = rng.within(-9.0, 9.0);
+        let rod = S::Rod(at + out * d + along * slid, along, small);
+        let h = Vector3::new(40.0, 40.0, 40.0);
+        let region = BBox::new(at - h, at + h);
+        let (a, b) = (ring.build(), rod.build());
+        let met = intersect(&a, &b, &region).unwrap();
+        let SurfaceIntersection::Meets {
+            branches, nodes, ..
+        } = met
+        else {
+            panic!("{turn}: one surface")
+        };
+        let what = format!("{turn}: R {big} r {small} d {d}");
+        let mut widest = [0.0_f64; 2];
+        for branch in &branches {
+            assert!(branch.curve.is_exact(), "{what}");
+            assert_eq!(
+                branch.tangent,
+                matches!(branch.curve, BranchCurve::Circle(_)),
+                "{what}"
+            );
+            let (lo, hi) = branch.range();
+            for i in 0..200 {
+                let t = lo + (hi - lo) * f64::from(i) / 200.0;
+                let p = branch.curve.as_curve().evaluate(t).unwrap().position;
+                assert!(ring.off(p).abs() < 1e-10, "{what}: {}", ring.off(p));
+                assert!(rod.off(p).abs() < 1e-10, "{what}: {}", rod.off(p));
+                let v = p - at;
+                let (y, c) = (v.dot(&along), v.dot(&out) - d);
+                let one = (big - d) * (big + d + 2.0 * c);
+                let other = (big + d) * (big - d - 2.0 * c);
+                let on = usize::from((y * y - one).abs() > (y * y - other).abs());
+                assert!((y * y - [one, other][on]).abs() < 1e-8, "{what}: {y}");
+                widest[on] = widest[on].max(y.abs());
+            }
+        }
+        // As far along as each branch reaches: at θ = 0 and at θ = π.
+        let reach = |h2: f64| h2.max(0.0).sqrt();
+        let want = [
+            reach((big - d) * (big + d + 2.0 * small)),
+            reach((big + d) * (big - d + 2.0 * small)),
+        ];
+        for k in 0..2 {
+            assert!(
+                (widest[k] - want[k]).abs() < 2e-2 * big,
+                "{what}: {widest:?} {want:?}"
+            );
+        }
+        let crossings = match turn % 3 {
+            0 => 2,
+            1 => 4,
+            _ => 0,
+        };
+        assert_eq!(nodes.len(), crossings, "{what}");
+        for p in nodes {
+            let v = p - at;
+            assert!((v.dot(&up).abs() - small).abs() < 1e-10, "{what}");
+            assert!((v - up * v.dot(&up)).magnitude() - big < 1e-10, "{what}");
+        }
+    }
 }

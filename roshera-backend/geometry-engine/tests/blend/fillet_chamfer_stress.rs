@@ -581,7 +581,7 @@ fn blend_crossing_blend() {
 
     let counts = table.render("BLEND-CROSSING-BLEND (#70 class)");
     eprintln!("NOTE: any FAIL here is candidate KNOWN #70 (chamfer-crosses-fillet).");
-    gate(&counts, "BLEND-CROSSING-BLEND (#70 class)", 1);
+    gate(&counts, "BLEND-CROSSING-BLEND (#70 class)", 0);
 }
 
 // ===========================================================================

@@ -141,6 +141,16 @@ export const STEP_ROW_TOOLS: Readonly<Record<string, Spec>> = {
     const n = count(a?.sections);
     return { op: "other", title: "Loft", value: n === null ? null : plural(n, "section") };
   },
+  height_field: (a) => ({
+    op: "other",
+    title: "Height field",
+    value: join(num(a?.size?.[0]), " × ", num(a?.size?.[1]), " mm"),
+  }),
+  scaled_loft: (a) => ({ op: "other", title: "Scaled loft", value: join(num(a?.height), " mm") }),
+  path_sweep: (a) => {
+    const n = count(a?.path?.control_points);
+    return { op: "other", title: "Sweep along a path", value: n === null ? null : plural(n, "path point") };
+  },
   sketch_extrude: (a) => ({ op: "extrude", title: "Extrude sketch", value: join(num(abs(a?.distance)), " mm") }),
   psketch_extrude: (a) => ({ op: "extrude", title: "Extrude sketch", value: join(num(abs(a?.distance)), " mm") }),
   psketch_revolve: (a) => {

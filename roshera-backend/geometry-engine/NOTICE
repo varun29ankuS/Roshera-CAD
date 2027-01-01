@@ -66,3 +66,10 @@ src/operations/section_round.rs, src/operations/set_back_smooth.rs
 Parts of these files are ported from springrep, `src/blend/shaped.rs` and
 `src/blend/shaped/corner.rs`, and changed, as each says in its header comment.
 Copyright (c) 2026 Springcraft, Inc.; used under the MIT licence above.
+
+src/operations/mixed_corner/swallowed.rs, src/operations/mixed_corner/order.rs
+------------------------------------------------------------------------------
+
+Ported from springrep, `src/blend/prism/swallowed.rs` and `src/blend/mixed.rs`,
+and changed, as each says in its header comment. Copyright (c) 2026 Springcraft,
+Inc.; used under the MIT licence above.

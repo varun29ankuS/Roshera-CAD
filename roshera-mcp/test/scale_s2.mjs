@@ -178,8 +178,10 @@ const table = buildTable();
   // 172 -> 173 (2026-12-28): drawing_edits -- several sheet edits as one.
   // 173 -> 174 (2026-12-28): drawing_scheme -- what a sheet is measured from.
   // 174 -> 176 (2026-12-30): extrude_face, psketch_edit.
-  if (table.size === 176) pass("table holds 176 tools (171 kernel + 2 composition + 3 meta)");
-  else fail(`table size ${table.size}, expected 176`);
+  // 176 -> 177 (2026-12-30): height_field.
+  // 177 -> 179 (2026-12-31): scaled_loft, path_sweep.
+  if (table.size === 179) pass("table holds 179 tools (174 kernel + 2 composition + 3 meta)");
+  else fail(`table size ${table.size}, expected 179`);
 
   // NOTE: this block's pinned counts (core=18, minimal=21) reflect a PRE-
   // EXISTING drift discovered while rebuilding dist/ for DFM S7, not a count
@@ -230,8 +232,10 @@ const table = buildTable();
   // 168 -> 169 (2026-12-28): drawing_scheme.
   // 169 -> 171 (2026-12-28, counted 12-30): drawing_notes, drawing_edits.
   // 171 -> 173 (2026-12-30): extrude_face, psketch_edit.
-  if (full.length === 173) pass("full surface exposes exactly 173 tools (meta excluded)");
-  else fail(`full surface exposes ${full.length}, expected 173`);
+  // 173 -> 174 (2026-12-30): height_field.
+  // 174 -> 176 (2026-12-31): scaled_loft, path_sweep.
+  if (full.length === 176) pass("full surface exposes exactly 176 tools (meta excluded)");
+  else fail(`full surface exposes ${full.length}, expected 176`);
   if (!full.some((n) => META_SURFACE.includes(n)))
     pass("full surface omits the meta-tools (they are the minimal-surface mechanism)");
   else fail("full surface unexpectedly includes meta-tools");

@@ -1,4 +1,5 @@
-//! Freeform faces cut by planes and cylinders: the faces [`super::whole::take`] finds not
+//! Freeform faces cut by planes, cylinders, cones and spheres, and walls swept straight by
+//! those and by each other: the faces [`super::whole::take`] finds not
 //! clear of the other operand, carried through the stages beside the faces
 //! the pipeline reads itself.
 //!
@@ -10,10 +11,11 @@
 
 use super::*;
 use crate::operations::boolean_general::carrier::Carrier;
+use crate::operations::boolean_general::extruded::Traced;
 use crate::operations::boolean_general::sheet_draw::{SheetGeo, Trimmed};
 use crate::operations::boolean_general::sheet_measure::{measure_region, Cut};
 use crate::operations::boolean_general::ssi::solve::intersect_carriers;
-use crate::operations::boolean_general::whole::{cuts_a_sheet, room_beside, Sheeted};
+use crate::operations::boolean_general::whole::{cuts_a_sheet, passes, room_beside, Sheeted};
 use std::sync::Arc;
 
 /// A face either kind of pair is made of: one the pipeline reads, or a sheet.
@@ -93,11 +95,11 @@ impl SheetFace {
             return Ok(Some(Where::Outside));
         };
         let geo = self.geo()?;
-        let q = geo.turned(uv);
+        let q = geo.place(uv);
         // How long a step in each parameter is here.
         let (_, du, dv) =
             crate::operations::boolean_general::carrier::Patch::jet(self.of.sheet.as_ref(), uv);
-        let size = (du.magnitude(), dv.magnitude());
+        let size = geo.size(uv, du, dv);
         Ok(geo.holds(&self.boundary, q, size, 0.0).map(|inside| {
             if inside {
                 Where::Inside(uv)
@@ -120,7 +122,17 @@ impl SheetFace {
     }
 }
 
-/// Where a straight edge of the other operand passes through a sheet.
+impl Traced {
+    fn branches(self) -> impl Iterator<Item = Branch> {
+        self.curves.into_iter().map(|(curve, range)| Branch {
+            closed: matches!(curve, BranchCurve::Circle(_)),
+            curve,
+            range,
+        })
+    }
+}
+
+/// Where an edge of the other operand passes through a sheet.
 pub(super) struct Pass {
     pub at: Point3,
     /// Its side and the edge.
@@ -141,8 +153,13 @@ impl<'m> Work<'m> {
             let room = room_beside(&f.of.stands);
             let reach = padded(f.bbox(), room);
             for (&eid, oe) in &self.edges[side] {
+                // It meets the patch's border, if anything: an edge of a face.
+                if f.of.shares.edges.contains(&eid) {
+                    continue;
+                }
                 let near = padded(oe.bbox, room);
-                if !oe.straight || !overlap(&near, &reach) || f.of.sheet.stays_out(&near) {
+                let told = oe.straight || f.of.swept.is_some();
+                if !overlap(&near, &reach) || f.of.sheet.stays_out(&near) {
                     continue;
                 }
                 let end = |k: usize, v: usize| oe.loose[k].or_else(|| self.pool.point(v));
@@ -150,10 +167,19 @@ impl<'m> Work<'m> {
                     continue;
                 };
                 // `take` proved as much of every edge this near.
-                let Some(passes) = f.of.sheet.passed(a, b, room) else {
+                let found = passes(
+                    (f.of.sheet.as_ref(), f.of.swept.as_ref()),
+                    (oe.curve, oe.range),
+                    oe.straight.then_some((a, b)),
+                    room,
+                );
+                let Some(found) = found else {
+                    if !told {
+                        continue;
+                    }
                     return Err(GeneralBooleanError::UnsupportedCurve { edge: eid });
                 };
-                for at in passes {
+                for at in found {
                     let Some(across) = f.outward_near(at, tol::BAND) else {
                         return Err(GeneralBooleanError::UnsupportedCurve { edge: eid });
                     };
@@ -178,8 +204,8 @@ impl<'m> Work<'m> {
         }
     }
 
-    /// Stage 3 for the sheets: each with every plane and cylinder of the other
-    /// operand near it.
+    /// Stage 3 for the sheets: each with every face of the other operand near
+    /// it.
     #[allow(clippy::type_complexity)] // Reason: one use, the two lists `face_curves` fills.
     pub(super) fn sheet_curves(&self) -> Result<(Vec<Branch>, Vec<(Member, Member)>, bool)> {
         let (mut branches, mut pairs, mut near) = (Vec::new(), Vec::new(), false);
@@ -190,17 +216,36 @@ impl<'m> Work<'m> {
                 if !overlap(&bbox, &padded(face.bbox, tol::LINEAR)) {
                     continue;
                 }
+                if f.of.shares.faces.contains(&face.id) {
+                    near = true;
+                    continue;
+                }
                 // `take` lets nothing else this near.
-                if !cuts_a_sheet(&face.surface) {
+                let turned = f.of.turned.as_ref();
+                if !(cuts_a_sheet(&face.surface)
+                    || turned.is_some_and(|w| w.shares_its_axis(&face.surface)))
+                {
                     return Err(GeneralBooleanError::UnsupportedPair {
                         a: "freeform",
                         b: face.surface.kind(),
                     });
                 }
+                let traced = match (&f.of.swept, &f.of.turned) {
+                    (Some(w), _) => w.meets(&face.surface)?,
+                    (None, Some(w)) => w.meets(&face.surface)?,
+                    (None, None) => None,
+                };
+                if let Some(traced) = traced {
+                    for b in traced.branches() {
+                        branches.push(b);
+                        pairs.push((Member::Sheet(s), Member::Face(g)));
+                    }
+                    continue;
+                }
                 let own: Arc<dyn Carrier> = f.of.sheet.clone();
                 let cutter: Arc<dyn Carrier> = Arc::new(face.surface);
                 let found = intersect_carriers(f.of.sheet.as_ref(), &own, &cutter, bbox.0, bbox.1)?;
-                if !found.touching.is_empty() {
+                if !(found.touching.is_empty() && found.nodes.is_empty()) {
                     return Err(GeneralBooleanError::UnsupportedContact(format!(
                         "a {} touches a freeform face",
                         face.surface.kind()
@@ -214,6 +259,25 @@ impl<'m> Work<'m> {
                         curve: BranchCurve::Solved(Box::new(b)),
                     });
                     pairs.push((Member::Sheet(s), Member::Face(g)));
+                }
+            }
+            for (r, g) in self.sheets.iter().enumerate().skip(s + 1) {
+                if g.side() == f.side() || !overlap(&bbox, &padded(g.bbox(), tol::LINEAR)) {
+                    continue;
+                }
+                let refused = || GeneralBooleanError::UnsupportedPair {
+                    a: "freeform",
+                    b: "freeform",
+                };
+                let (Some(w), Some(o)) = (&f.of.swept, &g.of.swept) else {
+                    return Err(refused());
+                };
+                if !w.beside(o) {
+                    return Err(refused());
+                }
+                for b in w.crossed_by(o)?.ok_or_else(refused)?.branches() {
+                    branches.push(b);
+                    pairs.push((Member::Sheet(s), Member::Sheet(r)));
                 }
             }
         }
@@ -282,6 +346,11 @@ impl<'m> Work<'m> {
                 let Some(mid) = self.piece_mid(p) else {
                     return Ok(Where::Outside);
                 };
+                // A piece of its own edge, which a cut may run along.
+                let own = self.sheets[s].boundary.iter().flatten();
+                if own.into_iter().any(|h| h.piece == p) {
+                    return Ok(Where::Boundary);
+                }
                 self.sheets[s]
                     .locate(mid)?
                     .ok_or_else(|| self.unsplit_sheet(s, "a cut runs too near its edge to tell"))
@@ -333,7 +402,7 @@ impl<'m> Work<'m> {
             .into_iter()
             .chain(arrange::spread_points(&polys))
             .take(PROBES)
-            .map(|(q, _)| f.of.sheet.point(geo.turned(q)))
+            .map(|(q, _)| f.of.sheet.point(geo.params(q)))
             .collect())
     }
 

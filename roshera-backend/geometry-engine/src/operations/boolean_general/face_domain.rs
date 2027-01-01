@@ -57,7 +57,7 @@ use super::pcurve::{follow, project_on, TrimCurve};
 use super::recognise::{opposed, recognise};
 use super::surface::AnalyticSurface;
 use super::tol;
-use crate::math::{Point3, Tolerance, Vector2};
+use crate::math::{Tolerance, Vector2, Vector3};
 use crate::primitives::face::{Face, FaceId};
 use crate::primitives::topology_builder::BRepModel;
 
@@ -433,6 +433,32 @@ fn along_pole(s: &AnalyticSurface, a: Vector2, b: Vector2) -> bool {
         && (a.x - b.x).abs() > 1e-9
 }
 
+/// Whether a seam runs along a meridian of `s`, as those of a window of it do. One of a
+/// ball's zone about another axis does not: the zone may hold the poles of `s`, and
+/// what its loop runs round in the parameter plane is not the zone.
+fn on_meridian(s: &AnalyticSurface, seam: &Raw<'_>) -> bool {
+    let AnalyticSurface::Sphere { frame, .. } = s else {
+        return true;
+    };
+    let from_axis = |t: f64| {
+        let d = seam.curve.eval(t) - frame.origin;
+        d - frame.z * d.dot(&frame.z)
+    };
+    let at = [0.0, 0.25, 0.5, 0.75, 1.0].map(|k| from_axis(seam.t0 + (seam.t1 - seam.t0) * k));
+    let far = at.iter().copied().fold(Vector3::ZERO, |a, b| {
+        if b.magnitude() > a.magnitude() {
+            b
+        } else {
+            a
+        }
+    });
+    let Ok(way) = far.normalize() else {
+        return true;
+    };
+    at.iter()
+        .all(|d| (*d - way * d.dot(&way)).magnitude() <= tol::BAND)
+}
+
 /// The loop's trims with their images, each continuing from the last; a
 /// pole trim where two meet at a pole at different `u`.
 /// A joint open wider than [`MAX_GAP`] is bridged, and added to `joints`.
@@ -442,7 +468,7 @@ fn lift_loop<'m>(
     index: usize,
     joints: &mut Vec<Joint>,
 ) -> Result<Lifted<'m>> {
-    let has_seam = raw.iter().any(|r| r.seam);
+    let has_seam = raw.iter().any(|r| r.seam) && raw.iter().all(|r| !r.seam || on_meridian(s, r));
     let n = raw.len();
     // The gap the model leaves at each joint, the trim after it.
     let mut gaps = vec![0.0; n];

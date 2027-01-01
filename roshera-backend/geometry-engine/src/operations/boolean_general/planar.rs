@@ -1197,9 +1197,9 @@ impl<'m> Work<'m> {
     }
 
     /// Coplanar pairs: two planes, every vertex of each within `LINEAR` of
-    /// the other's plane; and same-surface pairs: two cylinders or two
-    /// spheres one surface to rounding ([`surface_offset`]). Two curved
-    /// faces a hair off one surface are refused.
+    /// the other's plane; and same-surface pairs: two curved faces nowhere
+    /// further apart than that ([`surface_offset`]). Two a hair more off
+    /// one surface are refused.
     fn find_coplanar(&mut self) -> Result<()> {
         let n = self.faces.len();
         let mut coplanar = vec![Vec::new(); n];
@@ -1223,7 +1223,7 @@ impl<'m> Work<'m> {
                 if !x.is_plane() && !y.is_plane() {
                     // Two curved faces on one surface to rounding are a
                     // same-surface pair, read as a coplanar one is; a hair
-                    // off one surface, past rounding and within the band,
+                    // off one surface, past `LINEAR` and within the band,
                     // they leave slivers thinner than the model holds.
                     if !overlap(&padded(x.bbox, tol::BAND), &padded(y.bbox, tol::BAND)) {
                         continue;
@@ -1233,10 +1233,11 @@ impl<'m> Work<'m> {
                         continue;
                     };
                     let at = x.surface.frame().origin;
-                    if tol::within(off, TANGENT_EXACT, at) {
+                    if tol::within(off, tol::LINEAR, at) {
                         coplanar[fa].push(fb);
                         coplanar[fb].push(fa);
                     } else if tol::within(off, tol::BAND, at) {
+                        tracing::debug!("{off:e} apart: {:?} and {:?}", x.surface, y.surface);
                         return Err(GeneralBooleanError::UnsupportedContact(
                             "two curved faces lie a hair off one surface".into(),
                         ));
@@ -1517,6 +1518,11 @@ impl<'m> Work<'m> {
                     let near = self.curved_contact(fa, fb)?;
                     tangent |= near.touch;
                     taken.extend(near.taken);
+                    tracing::trace!(
+                        "faces {fa} and {fb}, both curved: apart {}, touch {}",
+                        near.apart,
+                        near.touch
+                    );
                     if near.apart {
                         continue;
                     }
@@ -2066,6 +2072,11 @@ impl<'m> Work<'m> {
             });
         }
         self.split = split_curves(&bases, &mut self.pool)?;
+        tracing::trace!(
+            "{} edges and cuts, in pieces {:?}",
+            bases.len(),
+            self.split.of_base
+        );
         for k in 0..self.split.pieces.len() {
             let piece = &self.split.pieces[k];
             if piece.ends.is_some() {
@@ -2304,6 +2315,10 @@ impl<'m> Work<'m> {
             for &p in &self.split.of_base[bi] {
                 let wa = self.locate_on(fa, p)?;
                 let wb = self.locate_on(fb, p)?;
+                tracing::trace!(
+                    "a cut of {fa:?} and {fb:?} at {:?}: {wa:?}, {wb:?}",
+                    self.piece_mid(p)
+                );
                 let mut cut = |m: Member| match m {
                     Member::Face(f) => cuts[f].insert(p),
                     Member::Sheet(s) => on_sheets[s].insert(p),
@@ -2838,7 +2853,18 @@ impl<'m> Work<'m> {
         let undecided = || GeneralBooleanError::Undecided {
             face: self.faces[f].id,
         };
-        let p = self.probe(f, region, unbounded).ok_or_else(undecided)?;
+        let told = |what: &str| {
+            let ends = region.iter().map(|l| {
+                let at = l.iter().map(|h| (h.piece, self.point(h.from)));
+                at.collect::<Vec<_>>()
+            });
+            let ends: Vec<_> = ends.collect();
+            tracing::debug!("a piece of face {} {what}: {ends:?}", self.faces[f].id);
+        };
+        let p = self.probe(f, region, unbounded).ok_or_else(|| {
+            told("holds no point");
+            undecided()
+        })?;
         let face = &self.faces[f];
         for &g in &self.coplanar[f] {
             let gf = &self.faces[g];
@@ -2873,6 +2899,7 @@ impl<'m> Work<'m> {
                 return Ok((if inside { Class::In } else { Class::Out }, q));
             }
         }
+        told("has no ray that tells its side");
         Err(undecided())
     }
 
@@ -2911,6 +2938,16 @@ impl<'m> Work<'m> {
             let mut insides = Vec::with_capacity(regions.len());
             for ((ri, region), (class, inside)) in regions.iter().enumerate().zip(known) {
                 let unbounded = open == Some(ri);
+                tracing::trace!(
+                    "face {} of operand {}: a piece is {class:?} at {inside:?}: {:?}",
+                    face.id,
+                    face.side,
+                    region
+                        .iter()
+                        .map(|l| l.iter().map(|h| (h.piece, h.fwd, self.point(h.from))))
+                        .map(Iterator::collect::<Vec<_>>)
+                        .collect::<Vec<_>>()
+                );
                 classes.push(class);
                 insides
                     .push((!(apart && face.is_plane())).then(|| (inside, face.outward_at(inside))));

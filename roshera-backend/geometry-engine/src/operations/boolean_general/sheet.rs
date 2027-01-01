@@ -103,15 +103,31 @@ fn restrict(c: &mut [[f64; 4]], a: f64, b: f64) {
 
 impl Net {
     fn value(&self, s: f64, t: f64) -> [f64; 4] {
-        let q = self.q + 1;
-        let mut rows: Vec<[f64; 4]> = Vec::with_capacity(self.p + 1);
-        let mut row = vec![[0.0; 4]; q];
-        for i in 0..=self.p {
-            row.copy_from_slice(&self.at[i * q..(i + 1) * q]);
-            cut(&mut row, t, true);
-            rows.push(row[0]);
+        // A foot is a few hundred of these: none of them asks for memory
+        // unless its degree is past any in use.
+        const HELD: usize = 16;
+        let (p, q) = (self.p + 1, self.q + 1);
+        if p <= HELD && q <= HELD {
+            let (mut rows, mut row) = ([[0.0; 4]; HELD], [[0.0; 4]; HELD]);
+            self.value_in((s, t), &mut rows[..p], &mut row[..q])
+        } else {
+            self.value_in((s, t), &mut vec![[0.0; 4]; p], &mut vec![[0.0; 4]; q])
         }
-        cut(&mut rows, s, true);
+    }
+
+    /// [`Self::value`], worked out in `rows` and `row`.
+    fn value_in(
+        &self,
+        (s, t): (f64, f64),
+        rows: &mut [[f64; 4]],
+        row: &mut [[f64; 4]],
+    ) -> [f64; 4] {
+        for (held, own) in rows.iter_mut().zip(self.at.chunks_exact(row.len())) {
+            row.copy_from_slice(own);
+            cut(row, t, true);
+            *held = row[0];
+        }
+        cut(rows, s, true);
         rows[0]
     }
 
@@ -390,6 +406,9 @@ pub struct Sheet {
     /// Whether the second derivatives carry on across every seam too. Where
     /// they jump, what the third bound on one piece says nothing of the next.
     even: bool,
+    /// Whether it closes on itself in `v`, smoothly: the parameters of its two
+    /// sides across `v` are one place.
+    round: bool,
     /// The largest coordinate of its points.
     size: f64,
 }
@@ -486,6 +505,7 @@ impl Sheet {
             us,
             vs,
             even: false,
+            round: false,
             size: 0.0,
         };
         sheet.size = widest(&sheet.pieces);
@@ -593,6 +613,19 @@ impl Sheet {
         })
     }
 
+    /// The patch, which its caller knows to close on itself in `v`.
+    pub(crate) fn going_round(self) -> Sheet {
+        Sheet {
+            round: true,
+            ..self
+        }
+    }
+
+    /// Whether it closes on itself in `v`.
+    pub(crate) fn goes_round(&self) -> bool {
+        self.round
+    }
+
     /// The parameter ranges.
     pub fn domain(&self) -> Cell {
         let ends = |e: &[f64]| (e[0], e[e.len() - 1]);
@@ -612,7 +645,17 @@ impl Sheet {
         self.piece(slot(&self.us, uv.x), slot(&self.vs, uv.y))
     }
 
+    /// `uv` with its turn, on a patch that goes round, brought into the range.
+    pub(crate) fn home(&self, uv: Vector2) -> Vector2 {
+        if !self.round {
+            return uv;
+        }
+        let (lo, hi) = self.domain().v;
+        Vector2::new(uv.x, lo + (uv.y - lo).rem_euclid(hi - lo))
+    }
+
     fn at(&self, uv: Vector2) -> Jet {
+        let uv = self.home(uv);
         self.find(uv).jet(uv)
     }
 
@@ -622,14 +665,19 @@ impl Sheet {
     }
 
     /// The foot of `p` found from `near`: the point whose offset to `p` is
-    /// square to the patch, within the rectangle and a little past it.
+    /// square to the patch, within the rectangle and a little past it, or any
+    /// way round one that goes round.
     fn foot(&self, p: Point3, near: Vector2) -> Option<(Vector2, Jet)> {
         let d = self.domain();
         let (lu, lv) = (d.u.1 - d.u.0, d.v.1 - d.v.0);
         let keep = |uv: Vector2| {
             Vector2::new(
                 uv.x.clamp(d.u.0 - PAST * lu, d.u.1 + PAST * lu),
-                uv.y.clamp(d.v.0 - PAST * lv, d.v.1 + PAST * lv),
+                if self.round {
+                    uv.y
+                } else {
+                    uv.y.clamp(d.v.0 - PAST * lv, d.v.1 + PAST * lv)
+                },
             )
         };
         if !(near.x.is_finite() && near.y.is_finite()) {
@@ -681,14 +729,33 @@ impl Sheet {
             let hi = if k == last { r.1 } else { r.1.min(e[k + 1]) };
             (hi > lo).then_some((lo, hi))
         };
+        // One that goes round comes by its pieces again: twice round holds any
+        // rectangle that starts on it and is at most once round.
+        let (lo, hi) = self.domain().v;
+        let round = if self.round { hi - lo } else { 0.0 };
+        let start = self.home(Vector2::new(cell.u.0, cell.v.0)).y;
+        let tall = cell.v.1 - cell.v.0;
+        let turned = if self.round {
+            (start, start + tall.min(round))
+        } else {
+            cell.v
+        };
         let mut all: Option<(Reach, f64)> = None;
         let mut count = 0;
         for i in 0..m {
             let Some(u) = part(&self.us, i, m - 1, cell.u) else {
                 continue;
             };
-            for j in 0..n {
-                let Some(v) = part(&self.vs, j, n - 1, cell.v) else {
+            for k in 0..if self.round { 2 * n } else { n } {
+                let (j, back) = (k % n, if k < n { 0.0 } else { round });
+                let v = (turned.0 - back, turned.1 - back);
+                let v = if self.round {
+                    let v = (v.0.max(self.vs[j]), v.1.min(self.vs[j + 1]));
+                    (v.1 > v.0).then_some(v)
+                } else {
+                    part(&self.vs, j, n - 1, v)
+                };
+                let Some(v) = v else {
                     continue;
                 };
                 let (r, third) = self.piece(i, j).reach(&Cell { u, v })?;
@@ -898,7 +965,8 @@ impl Carrier for Sheet {
 
     fn holds(&self, uv: Vector2) -> bool {
         let d = self.domain();
-        uv.x >= d.u.0 && uv.x <= d.u.1 && uv.y >= d.v.0 && uv.y <= d.v.1
+        let level = self.round || uv.y >= d.v.0 && uv.y <= d.v.1;
+        uv.x >= d.u.0 && uv.x <= d.u.1 && level
     }
 
     fn moved(&self, m: &Matrix4, _k: f64) -> Option<Arc<dyn Carrier>> {
@@ -922,6 +990,7 @@ impl Carrier for Sheet {
             us: self.us.clone(),
             vs: self.vs.clone(),
             even: self.even,
+            round: self.round,
         }))
     }
 }

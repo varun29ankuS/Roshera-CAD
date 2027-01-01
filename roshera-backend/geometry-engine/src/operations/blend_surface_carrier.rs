@@ -29,7 +29,7 @@
 //! | `AnalyticPlanePlane`     | `Cylindrical`   | `GeneralNurbs`  |
 //! | `AnalyticPlaneCylinder`  | `Toroidal`      | `GeneralNurbs`  |
 //! | `AnalyticPlaneSphere`    | `Toroidal`      | `GeneralNurbs`  |
-//! | `AnalyticCylCylCoaxial`  | `Cylindrical`   | `GeneralNurbs`  |
+//! | `AnalyticParallelWalls`  | `Cylindrical`   | `GeneralNurbs`  |
 //! | `Marched { .. }`         | `GeneralNurbs`  | `GeneralNurbs`  |
 //!
 //! # What this slice does *not* do
@@ -69,7 +69,7 @@ use crate::operations::spine_solver::{SolverKind, SpineRail, SpineRailSample};
 pub enum BlendSurfaceCarrier {
     /// Cylindrical patch. Emitted when the spine is a straight line
     /// and the rolling-ball radius is constant along it:
-    /// `AnalyticPlanePlane + constant` and `AnalyticCylCylCoaxial + constant`.
+    /// `AnalyticPlanePlane + constant` and `AnalyticParallelWalls + constant`.
     Cylindrical,
     /// Toroidal patch. Emitted when the spine is a planar circular
     /// arc and the rolling-ball radius is constant along it:
@@ -111,7 +111,7 @@ impl BlendSurfaceCarrier {
     pub fn dispatch(solver_kind: SolverKind, radius_is_constant: bool) -> Self {
         match (solver_kind, radius_is_constant) {
             (SolverKind::AnalyticPlanePlane, true) => Self::Cylindrical,
-            (SolverKind::AnalyticCylCylCoaxial, true) => Self::Cylindrical,
+            (SolverKind::AnalyticParallelWalls, true) => Self::Cylindrical,
             (SolverKind::AnalyticPlaneCylinder, true) => Self::Toroidal,
             (SolverKind::AnalyticPlaneSphere, true) => Self::Toroidal,
             (SolverKind::Marched { .. }, _) => Self::GeneralNurbs,
@@ -255,17 +255,17 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_cyl_cyl_coaxial_constant_is_cylindrical() {
+    fn dispatch_parallel_walls_constant_is_cylindrical() {
         assert_eq!(
-            BlendSurfaceCarrier::dispatch(SolverKind::AnalyticCylCylCoaxial, true),
+            BlendSurfaceCarrier::dispatch(SolverKind::AnalyticParallelWalls, true),
             BlendSurfaceCarrier::Cylindrical
         );
     }
 
     #[test]
-    fn dispatch_cyl_cyl_coaxial_variable_is_general_nurbs() {
+    fn dispatch_parallel_walls_variable_is_general_nurbs() {
         assert_eq!(
-            BlendSurfaceCarrier::dispatch(SolverKind::AnalyticCylCylCoaxial, false),
+            BlendSurfaceCarrier::dispatch(SolverKind::AnalyticParallelWalls, false),
             BlendSurfaceCarrier::GeneralNurbs
         );
     }

@@ -27,6 +27,8 @@ pub enum OperationKind {
     Loft,
     /// A freeform NURBS-skinned loft (`operations::nurbs_loft`).
     NurbsLoft,
+    /// A block under a spline of heights (`operations::height_field`).
+    HeightField,
     Sweep,
     Boolean,
     Fillet,
@@ -53,6 +55,7 @@ impl OperationKind {
                 | OperationKind::Revolve
                 | OperationKind::Loft
                 | OperationKind::NurbsLoft
+                | OperationKind::HeightField
                 | OperationKind::Sweep
                 | OperationKind::Boolean
                 | OperationKind::Fillet
@@ -73,6 +76,7 @@ impl OperationKind {
             OperationKind::Revolve => "revolve".into(),
             OperationKind::Loft => "loft".into(),
             OperationKind::NurbsLoft => "nurbs_loft".into(),
+            OperationKind::HeightField => "height_field".into(),
             OperationKind::Sweep => "sweep".into(),
             OperationKind::Boolean => "boolean".into(),
             OperationKind::Fillet => "fillet".into(),

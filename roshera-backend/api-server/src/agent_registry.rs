@@ -394,6 +394,68 @@ fn raw_tools() -> Vec<ToolSpec> {
             }),
         ),
         t(
+            "height_field",
+            Core,
+            Experimental,
+            Curated,
+            "Block whose top is a smooth spline surface over a grid of control heights: crowned pads, dished plates, terrain.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "size": ntuple(2, "[x, y] size of the base (mm)"),
+                    "heights": {"type": "array", "minItems": 2, "items": {"type": "array", "minItems": 2, "items": {"type": "number", "exclusiveMinimum": 0}}, "description": "control heights (mm), heights[i][j] with i along x, j along y"},
+                    "knots_u": {"type": "array", "items": {"type": "number"}, "description": "clamped knots along x; even cubic if omitted"},
+                    "knots_v": {"type": "array", "items": {"type": "number"}, "description": "clamped knots along y; even cubic if omitted"},
+                    "origin": ntuple(3, "base corner under heights[0][0] [x,y,z] (mm)"),
+                    "x_axis": ntuple(3, "way the first size runs"),
+                    "y_axis": ntuple(3, "way the second size runs, square to x_axis"),
+                    "name": {"type": "string", "description": "display name for the part"}
+                },
+                "required": ["size", "heights"]
+            }),
+        ),
+        t(
+            "scaled_loft",
+            Core,
+            Experimental,
+            Curated,
+            "Outline joined by straight lines to its scaled copy: drafted bosses, funnels, stumps. Exact walls.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "outer": {"type": "array", "minItems": 1, "description": "outer loop: corners [x,y], or edges in walk order {kind:'line',start,end} | {kind:'arc',center,radius,start_angle,end_angle,ccw} (radians) | {kind:'circle',center,radius} | {kind:'nurbs',degree,control_points,weights,knots}"},
+                    "holes": {"type": "array", "items": {"type": "array"}, "description": "hole loops, each as outer"},
+                    "height": {"type": "number", "exclusiveMinimum": 0, "description": "how far up the copy stands (mm)"},
+                    "scale": {"type": "number", "exclusiveMinimum": 0, "description": "the copy's size, 1 = the outline's"},
+                    "about": ntuple(2, "point [x,y] the copy is drawn about; [0,0] if omitted"),
+                    "origin": ntuple(3, "where [0,0] of the outline is [x,y,z] (mm)"),
+                    "x_axis": ntuple(3, "the outline's x"),
+                    "y_axis": ntuple(3, "the outline's y, square to x_axis; up is x × y"),
+                    "name": {"type": "string", "description": "display name for the part"}
+                },
+                "required": ["outer", "height", "scale"]
+            }),
+        ),
+        t(
+            "path_sweep",
+            Core,
+            Experimental,
+            Curated,
+            "Outline following a smooth spline in space: bent bars, tubes, handles, ducts. Says how far its walls are off.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "outer": {"type": "array", "minItems": 1, "description": "outer loop about the path, as for scaled_loft: corners [x,y] or typed edges"},
+                    "holes": {"type": "array", "items": {"type": "array"}, "description": "hole loops, each as outer"},
+                    "path": {"type": "object", "description": "{control_points: [[x,y,z],...], degree?, knots?, weights?}; an even clamped cubic if only points"},
+                    "x_axis": ntuple(3, "which way the outline's x points at the start; any if omitted"),
+                    "twist_deg": {"type": "number", "description": "turn about the path by its end (degrees)"},
+                    "name": {"type": "string", "description": "display name for the part"}
+                },
+                "required": ["outer", "path"]
+            }),
+        ),
+        t(
             "shell",
             Core,
             Stable,
@@ -3245,7 +3307,9 @@ mod tests {
         // measured from (GET, PATCH, DELETE /api/drawings/{id}/scheme).
         // 159 -> 161 (2026-12-30): extrude_face (POST /api/geometry/face/extrude) and
         // psketch_edit (a sketch's constraints and entities, changed or removed).
-        assert_eq!(tools.len(), 161, "expected 161 tools, got {}", tools.len());
+        // 161 -> 162 (2026-12-30): height_field (POST /api/geometry/height_field).
+        // 162 -> 164 (2026-12-31): scaled_loft, path_sweep (POST /api/geometry/...).
+        assert_eq!(tools.len(), 164, "expected 164 tools, got {}", tools.len());
     }
 
     /// The served registry = this table + the backend-owned definitions, with
@@ -3268,7 +3332,9 @@ mod tests {
         // 168 -> 170 (2026-12-28, written notes, several edits at once): 158 table rows.
         // 170 -> 171 (2026-12-28, drawing_scheme): 159 table rows.
         // 171 -> 173 (2026-12-30, extrude_face, psketch_edit): 161 table rows.
-        assert_eq!(tools.len(), 173, "161 table rows + 12 assembly definitions");
+        // 173 -> 174 (2026-12-30, height_field): 162 table rows.
+        // 174 -> 176 (2026-12-31, scaled_loft, path_sweep): 164 table rows.
+        assert_eq!(tools.len(), 176, "164 table rows + 12 assembly definitions");
         let table: std::collections::HashSet<&str> = raw_tools().iter().map(|s| s.name).collect();
         let Ok(defs) = crate::agent_tools::definitions() else {
             unreachable!("definitions load");

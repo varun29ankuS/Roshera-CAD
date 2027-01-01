@@ -812,6 +812,7 @@ impl OperationsRegistry {
             seam_continuity: crate::operations::mixed_kind_corner_cap::SeamContinuity::C0,
             first_faces: std::collections::HashMap::new(),
             join_corners: true,
+            holds_freeform: true,
         };
 
         // Get the solid_id from the first edge's parent face

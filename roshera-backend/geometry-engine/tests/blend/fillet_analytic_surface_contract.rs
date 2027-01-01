@@ -16,9 +16,9 @@
 //! * `AnalyticPlanePlane`    — box edge.
 //! * `AnalyticPlaneCylinder` — cylinder cap rim.
 //!
-//! `AnalyticPlaneSphere` and `AnalyticCylCylCoaxial` are
-//! constructed-but-not-yet-wired-from-fixtures in the kernel; the
-//! pure-dispatch unit tests in the module cover them. `Marched` is
+//! `AnalyticPlaneSphere` is constructed-but-not-yet-wired-from-fixtures
+//! in the kernel; the pure-dispatch unit tests in the module cover it.
+//! `AnalyticParallelWalls` is covered by `made_in_turn.rs`. `Marched` is
 //! exercised by the radius-constancy tolerance guard
 //! (`linear_jitter_under_tolerance_routes_constant`) which forces
 //! the dispatch through the variable-radius arm without needing a

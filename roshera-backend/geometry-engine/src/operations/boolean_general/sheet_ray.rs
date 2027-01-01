@@ -109,7 +109,7 @@ impl Sheet {
         for piece in &self.pieces {
             // Most pieces of a large patch are nowhere near the line.
             let mut first = true;
-            let mut left = vec![piece.carried_on(&whole, past)?];
+            let mut left = vec![piece.carried_on(&whole, past, self.round)?];
             while let Some(cell) = left.pop() {
                 seen += usize::from(!std::mem::take(&mut first));
                 if seen > CELLS {
@@ -122,13 +122,19 @@ impl Sheet {
                 }
                 match piece.crossed(&cell, &line) {
                     Holds::Nothing => {}
-                    Holds::One(uv) => {
+                    Holds::One(mut uv) => {
+                        // Where it closes, its two ends are one place.
+                        if self.round {
+                            uv.y = whole.v.0 + (uv.y - whole.v.0).rem_euclid(long.1);
+                        }
                         let same = |m: &Met| {
-                            (m.uv.x - uv.x).abs() <= 1e-9 * long.0
-                                && (m.uv.y - uv.y).abs() <= 1e-9 * long.1
+                            (m.uv.x - uv.x).abs() <= 1e-9 * long.0 && {
+                                let off = (m.uv.y - uv.y).abs() / long.1;
+                                off <= 1e-9 || self.round && off >= 1.0 - 1e-9
+                            }
                         };
                         if !found.iter().any(same) {
-                            let t = (piece.jet(uv).at - p).dot(&d);
+                            let t = (self.at(uv).at - p).dot(&d);
                             found.push(Met { t, uv });
                         }
                     }
@@ -178,12 +184,17 @@ impl Sheet {
 impl super::Piece {
     /// Its cell, longer where it is at an end of the patch, `whole`: as far as
     /// [`PAST`], or less where its weights would not stay positive. `None`
-    /// where that is less than `past` long.
-    fn carried_on(&self, whole: &Cell, past: f64) -> Option<Cell> {
+    /// where that is less than `past` long. A patch that goes `round` goes on in
+    /// its other end there, not in this piece's own polynomials.
+    fn carried_on(&self, whole: &Cell, past: f64, round: bool) -> Option<Cell> {
         let own = self.cell;
         let by = (
             PAST * (whole.u.1 - whole.u.0),
-            PAST * (whole.v.1 - whole.v.0),
+            if round {
+                0.0
+            } else {
+                PAST * (whole.v.1 - whole.v.0)
+            },
         );
         let widen = |r: (f64, f64), all: (f64, f64), by: f64| {
             (

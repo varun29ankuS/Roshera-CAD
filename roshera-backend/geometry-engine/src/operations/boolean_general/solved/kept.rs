@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use super::super::guide::{both, prove, rounding, size, Pair, Span, Station};
+use super::super::guide::{both, join, rounding, size, Pair, Span, Station};
 use super::super::surface::AnalyticSurface;
 use super::super::tol;
 use super::{Guide, SolvedBranch};
@@ -162,7 +162,7 @@ impl SolvedBranch {
         let mut spans = Vec::with_capacity(k.spans.len());
         for (i, s) in k.spans.iter().enumerate() {
             let (p, q) = (stations.get(i)?, stations.get((i + 1) % n)?);
-            let proved = prove(&pair, p, q)?;
+            let proved = join(&pair, p, q)?;
             // The parameter over the span, as a branch is built with it.
             let step = 2.0 * proved.chord
                 / (p.along.dot(&proved.dir) + q.along.dot(&proved.dir))

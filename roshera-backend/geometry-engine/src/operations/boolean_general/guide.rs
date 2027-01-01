@@ -32,6 +32,7 @@
 use std::sync::Arc;
 
 use super::carrier::Carrier;
+use super::tol;
 use crate::math::{Point3, Vector2, Vector3};
 
 /// The two surfaces of a curve.
@@ -59,7 +60,8 @@ pub struct Span {
     /// The radius of the tube round the chord that holds the branch, and no
     /// other point of both surfaces.
     pub tube: f64,
-    /// `|A⁻¹|·H`: Newton's step `d` leaves at most this times `d²`.
+    /// `|A⁻¹|·H`: Newton's step `d` leaves at most this times `d²`. Nothing where the
+    /// branch is the chord itself.
     pub stiff: f64,
     /// `|A⁻¹|`: how far a rounding of the surfaces' values moves the point.
     pub lean: f64,
@@ -179,6 +181,52 @@ pub(crate) fn prove(pair: &Pair, p: &Station, q: &Station) -> Option<Span> {
     })
 }
 
+/// The span from `p` to `q` where [`prove`] holds or, close by a point where the
+/// surfaces are tangent, the straight way between the two.
+pub(crate) fn join(pair: &Pair, p: &Station, q: &Station) -> Option<Span> {
+    prove(pair, p, q).or_else(|| straight(pair, p, q))
+}
+
+/// The straight way from `p` to `q`, where the surfaces cross at so shallow an angle
+/// that rounding hides which point across it is theirs, and the branch keeps to it far
+/// within [`tol::LINEAR`]: it leaves it by no more than its two tangents turn off it.
+fn straight(pair: &Pair, p: &Station, q: &Station) -> Option<Span> {
+    /// The sine they cross at, at most.
+    const SHALLOW: f64 = 1e-3;
+    /// How much of the tolerance the way may be off the branch, and off the surfaces.
+    const SHARE: f64 = 1e-1;
+    let d = q.at - p.at;
+    let chord = d.magnitude();
+    if !(chord > 0.0 && chord.is_finite()) {
+        return None;
+    }
+    let dir = d * (1.0 / chord);
+    let mut least = f64::INFINITY;
+    for end in [p, q] {
+        let (_, sine) = tangent(pair, end.at, end.uv)?;
+        least = least.min(sine);
+        let turned = end.along.cross(&dir).magnitude();
+        if sine > SHALLOW || end.along.dot(&dir) <= 0.0 || turned * chord > SHARE * tol::LINEAR {
+            return None;
+        }
+    }
+    for i in 0..=4 {
+        let x = f64::from(i) / 4.0;
+        let uv = [0, 1].map(|k| p.uv[k] + (q.uv[k] - p.uv[k]) * x);
+        let (v, _, _) = both(pair, p.at + d * x, uv)?;
+        if v.iter().any(|v| v.abs() > SHARE * tol::LINEAR) {
+            return None;
+        }
+    }
+    Some(Span {
+        dir,
+        chord,
+        tube: SHARE * tol::LINEAR,
+        stiff: 0.0,
+        lean: 1.0 / least,
+    })
+}
+
 impl Span {
     /// How far along the chord `x`, a point of both surfaces, lies on this
     /// span's branch; `None` where it is outside the tube.
@@ -186,8 +234,16 @@ impl Span {
         let w = x - from.at;
         let s = w.dot(&self.dir);
         let off = (w - self.dir * s).magnitude();
-        let slack = 1e-9 * self.chord + self.lean * rounding(x, size(pair));
-        (s >= -slack && s <= self.chord + slack && off <= self.tube).then_some(s)
+        let slack = 1e-9 * self.chord + (self.lean * rounding(x, size(pair))).min(self.tube);
+        let mut wide = self.tube;
+        if self.stiff == 0.0 {
+            // By a node rounding puts a point of both surfaces this far off the branch;
+            // the node's next arm is some of the way to the node off.
+            const ARM: f64 = 0.1;
+            let hidden = tangent(pair, x, from.uv).map_or(0.0, |t| rounding(x, size(pair)) / t.1);
+            wide = wide.max(hidden.min(ARM * s.min(self.chord - s)));
+        }
+        (s >= -slack && s <= self.chord + slack && off <= wide).then_some(s)
     }
 
     /// The curve's point at the length `s` along the chord, and its images'
@@ -207,6 +263,10 @@ impl Span {
         let guess =
             lean(p.along) * (x * (1.0 - x) * (1.0 - x)) + lean(q.along) * (x * x * (x - 1.0));
         let uv0 = [0, 1].map(|k| p.uv[k] + (q.uv[k] - p.uv[k]) * x);
+        if self.stiff == 0.0 {
+            // The branch is the chord.
+            return Some((foot, uv0));
+        }
         let (mut at, mut uv) = (foot + guess * self.chord, uv0);
         let floor = rounding(foot, size(pair));
         for _ in 0..NEWTON_STEPS {

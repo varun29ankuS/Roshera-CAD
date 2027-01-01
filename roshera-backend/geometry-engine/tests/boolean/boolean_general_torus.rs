@@ -459,6 +459,74 @@ fn ring_beyond(big: f64, small: f64, c: f64) -> f64 {
     sum * half * h
 }
 
+/// A torus (R 6, r 2) and a slab whose side touches the inside of its tube, on each side of
+/// it, across its seam and clear of it: the section is a figure eight, and every result is
+/// made.
+#[test]
+fn a_slab_that_touches_the_inside_of_a_tube() {
+    let (big, small) = (6.0, 2.0);
+    let whole = 2.0 * PI * PI * big * small * small;
+    let beyond = ring_beyond(big, small, big - small);
+    let slab = 20.0 * 20.0 * 6.0;
+    // Of the suite's torus-cut-parallel-to-its-axis.
+    let tilted = Matrix4::from_cols(
+        Vector3::new(
+            -0.8896655596628136,
+            -0.15542152146136637,
+            0.4293475778626068,
+        ),
+        Vector3::new(0.2656631993648084, 0.5885709207332013, 0.7635491704995336),
+        Vector3::new(
+            -0.37137347300676604,
+            0.7933652512770557,
+            -0.4823414989537884,
+        ),
+        Vector3::new(0.92967154229569, 2.8162325514838553, -1.563098836405393),
+    );
+    let mut placed = poses();
+    placed.push(("tilted", tilted));
+    let sides = [
+        ([4.0, -10.0], [10.0, 10.0]),
+        ([-10.0, -10.0], [-4.0, 10.0]),
+        ([-10.0, 4.0], [10.0, 10.0]),
+        ([-10.0, -10.0], [10.0, -4.0]),
+    ];
+    let mut failures = Vec::new();
+    for (pose_name, pose) in placed {
+        for (lo, hi) in sides {
+            for (what, want) in [
+                ("both", beyond),
+                ("either", slab + whole - beyond),
+                ("the ring less the slab", whole - beyond),
+                ("the slab less the ring", slab - beyond),
+            ] {
+                let mut m = BRepModel::new();
+                let a = ring(&mut m, pose, Point3::ORIGIN, big, small);
+                let b = boxed(&mut m, pose, [lo[0], lo[1], -10.0], [hi[0], hi[1], 10.0]);
+                let (x, y, op) = match what {
+                    "both" => (a, b, Inter),
+                    "either" => (a, b, Union),
+                    "the ring less the slab" => (a, b, Diff),
+                    _ => (b, a, Diff),
+                };
+                let name = format!("{what}, from {lo:?} to {hi:?}, {pose_name}");
+                match boolean_general::boolean(&mut m, x, y, op, BooleanOptions::default()) {
+                    Err(e) => failures.push(format!("{name}: refused: {e}")),
+                    Ok(id) => {
+                        let sound = m.certify_solid(id).oriented;
+                        let volume = m.mass_properties_for(id).map(|p| p.volume);
+                        let right = volume.is_some_and(|v| (v - want).abs() <= 1e-6 * want);
+                        if !(sound && right) {
+                            failures.push(format!("{name}: {volume:?} for {want}, {sound}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    report(failures);
+}
+
 /// A torus (R 6, r 2) against the half-space x > c, the plane parallel to
 /// its axis, at the two places where the plane is tangent to the torus and a
 /// hair either side: c = 8 touches the tube's outside at a point, c = 4 its

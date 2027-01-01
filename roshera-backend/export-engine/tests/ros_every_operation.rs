@@ -15,9 +15,12 @@ use geometry_engine::operations::chamfer::{chamfer_edges, ChamferOptions, Chamfe
 use geometry_engine::operations::draft::{apply_draft, DraftOptions};
 use geometry_engine::operations::extrude::{extrude_polygon, ExtrudeOptions};
 use geometry_engine::operations::fillet::{fillet_edges, FilletOptions, FilletType};
+use geometry_engine::operations::height_field::{height_field_solid, HeightField};
 use geometry_engine::operations::nurbs_loft::{nurbs_loft, NurbsLoftOptions};
 use geometry_engine::operations::offset::{offset_solid, OffsetOptions};
+use geometry_engine::operations::path_sweep::{path_sweep, PathSpline, PathSweep};
 use geometry_engine::operations::revolve::{revolve_profile, RevolveOptions};
+use geometry_engine::operations::scaled_loft::{scaled_loft, Outline, ScaledLoft};
 use geometry_engine::operations::transform::{mirror, rotate, scale, TransformOptions};
 use geometry_engine::operations::{
     boolean_operation, loft_profiles, sweep_profile, transform_solid, BooleanOp, BooleanOptions,
@@ -28,6 +31,7 @@ use geometry_engine::primitives::edge::{Edge, EdgeId, EdgeOrientation};
 use geometry_engine::primitives::face::FaceId;
 use geometry_engine::primitives::solid::SolidId;
 use geometry_engine::primitives::topology_builder::{BRepModel, GeometryId, TopologyBuilder};
+use geometry_engine::sketch2d::sketch_topology::ProfileEdge;
 use model_facts::{differences, facts};
 use std::fmt::Debug;
 
@@ -111,7 +115,21 @@ fn cut(m: &mut BRepModel, op: BooleanOp) -> SolidId {
 
 type Build = fn(&mut BRepModel);
 
-const OPERATIONS: [(&str, Build); 20] = [
+/// A round outline on the ground.
+fn round_outline() -> Outline {
+    Outline {
+        origin: [0.0; 3],
+        x_axis: [1.0, 0.0, 0.0],
+        y_axis: [0.0, 1.0, 0.0],
+        outer: vec![ProfileEdge::Circle {
+            center: [0.0, 0.0],
+            radius: 2.0,
+        }],
+        holes: Vec::new(),
+    }
+}
+
+const OPERATIONS: [(&str, Build); 23] = [
     ("extrude", |m| {
         let p = [(0.0, 0.0), (9.0, 1.0), (7.0, 8.0), (4.0, 3.0)];
         let p = p.map(|(x, y)| Point3::new(x, y, 0.0));
@@ -144,6 +162,49 @@ const OPERATIONS: [(&str, Build); 20] = [
         };
         let sections = vec![section(0.0, 5.0), section(10.0, 3.0)];
         nurbs_loft(m, sections, NurbsLoftOptions::default()).expect("lofted");
+    }),
+    ("height field", |m| {
+        let field = HeightField {
+            origin: Point3::new(1.0, 2.0, 3.0),
+            x_axis: Vector3::X,
+            y_axis: Vector3::Y,
+            size: [20.0, 12.0],
+            knots_u: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            knots_v: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            heights: vec![
+                vec![5.0, 6.0, 5.5],
+                vec![6.0, 8.0, 6.5],
+                vec![5.0, 7.0, 4.0],
+            ],
+        };
+        height_field_solid(m, &field, &Default::default()).expect("built");
+    }),
+    ("scaled loft", |m| {
+        let loft = ScaledLoft {
+            outline: round_outline(),
+            height: 9.0,
+            scale: 0.6,
+            about: [3.0, 1.0],
+        };
+        scaled_loft(m, &loft, &Default::default()).expect("built");
+    }),
+    ("path sweep", |m| {
+        let sweep = PathSweep {
+            outline: round_outline(),
+            path: PathSpline {
+                degree: 3,
+                control_points: vec![
+                    [0.0; 3],
+                    [0.0, 0.0, 5.0],
+                    [2.0, 1.0, 10.0],
+                    [6.0, 2.0, 12.0],
+                ],
+                weights: None,
+                knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            },
+            twist: 0.3,
+        };
+        path_sweep(m, &sweep, &Default::default()).expect("built");
     }),
     ("union", |m| {
         cut(m, BooleanOp::Union);

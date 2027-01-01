@@ -58,6 +58,15 @@ pub enum BlendRadius {
     /// Piecewise (parameter, radius) samples, sorted by parameter in
     /// `[0, 1]`. Parameters and radii are otherwise free-form.
     Variable(Vec<(f64, f64)>),
+    /// From `start` at parameter 0 to `end` at parameter 1, as [`eased`] goes: the
+    /// blend runs on smoothly into one of a constant radius at either end.
+    Eased { start: f64, end: f64 },
+}
+
+/// A radius that leaves `start` and comes to `end` without a slope at either.
+pub(crate) fn eased(start: f64, end: f64, t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    start + (end - start) * t * t * (3.0 - 2.0 * t)
 }
 
 impl BlendRadius {
@@ -66,7 +75,9 @@ impl BlendRadius {
     pub fn min_value(&self) -> f64 {
         match self {
             BlendRadius::Constant(r) => *r,
-            BlendRadius::Linear { start, end } => start.min(*end),
+            BlendRadius::Linear { start, end } | BlendRadius::Eased { start, end } => {
+                start.min(*end)
+            }
             BlendRadius::Variable(samples) => samples
                 .iter()
                 .map(|(_, r)| *r)
@@ -78,7 +89,9 @@ impl BlendRadius {
     pub fn max_value(&self) -> f64 {
         match self {
             BlendRadius::Constant(r) => *r,
-            BlendRadius::Linear { start, end } => start.max(*end),
+            BlendRadius::Linear { start, end } | BlendRadius::Eased { start, end } => {
+                start.max(*end)
+            }
             BlendRadius::Variable(samples) => samples
                 .iter()
                 .map(|(_, r)| *r)
@@ -221,6 +234,9 @@ pub struct BlendGraph {
     /// `chains[i]` is the list of edge ids whose `BlendEdge.chain_id`
     /// equals `i as ChainId`.
     pub chains: Vec<Vec<EdgeId>>,
+    /// Vertices where two blend edges run on into one another: no corners, and
+    /// not among `vertices`.
+    pub joints: HashSet<VertexId>,
 }
 
 impl BlendGraph {

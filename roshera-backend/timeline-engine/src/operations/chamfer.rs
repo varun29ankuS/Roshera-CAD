@@ -138,6 +138,7 @@ impl OperationImpl for ChamferOp {
                     geometry_engine::operations::mixed_kind_corner_cap::SeamContinuity::C0,
                 first_faces: std::collections::HashMap::new(),
                 join_corners: true,
+                holds_freeform: true,
             };
 
             // Get the solid ID from the BRep (there should be one solid)

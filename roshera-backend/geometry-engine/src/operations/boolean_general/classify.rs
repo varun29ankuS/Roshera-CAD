@@ -114,12 +114,17 @@ pub(crate) fn ray_box(p: Point3, d: Vector3, bb: &(Point3, Point3)) -> Option<(f
 /// The parameters along the ray `p + t·d` (unit `d`) where it meets a
 /// quadric face's surface, with its surface normal there; `None` where it
 /// grazes the surface.
-fn quadric_hits(s: &RaySurface, p: Point3, d: Vector3) -> Option<Vec<(f64, Vector3)>> {
+fn quadric_hits(
+    s: &RaySurface,
+    p: Point3,
+    d: Vector3,
+    clear: &dyn Fn(Point3) -> bool,
+) -> Option<Vec<(f64, Vector3)>> {
     if let RaySurface::Cone { apex, z, sin, cos } = *s {
         return cone_hits(apex, z, sin, cos, p, d);
     }
     if let RaySurface::Torus(t) = *s {
-        return torus_hits(&t, p, d);
+        return torus_hits(&t, p, d, clear);
     }
     if let RaySurface::Turned(s) = *s {
         return super::revolved::ray(&s, p, d);
@@ -266,13 +271,31 @@ fn cone_hits(
 /// The parameters along the ray `p + t·d` (unit `d`) where it crosses the
 /// torus `t`, with its outward surface normal there; `None` where it touches
 /// the torus (a stationary point of the quartic within the tolerance of the
-/// surface, [`super::csi::ray_torus`]) or crosses it within the tangent angle.
-fn torus_hits(t: &AnalyticSurface, p: Point3, d: Vector3) -> Option<Vec<(f64, Vector3)>> {
-    let roots = super::csi::ray_torus(p, d, t)?;
-    let mut out = Vec::with_capacity(roots.len());
-    for r in roots {
+/// surface, [`super::csi::ray_torus`]) or crosses it within the tangent angle,
+/// unless that is `clear` of the face: a ray from one face to another beside it
+/// on the same torus starts on it.
+fn torus_hits(
+    t: &AnalyticSurface,
+    p: Point3,
+    d: Vector3,
+    clear: &dyn Fn(Point3) -> bool,
+) -> Option<Vec<(f64, Vector3)>> {
+    let met = super::csi::ray_torus(p, d, t);
+    let size = match *t {
+        AnalyticSurface::Torus { major, minor, .. } => major.abs() + minor,
+        _ => 0.0,
+    };
+    // A graze as deep as the tolerance goes through the surface this far to both
+    // sides of its middle at most.
+    let wide = 2.0 * (2.0 * tol::LINEAR * size).sqrt();
+    let off = |r: f64| [-wide, 0.0, wide].iter().all(|by| clear(p + d * (r + by)));
+    if !met.touches.iter().all(|&r| off(r)) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(met.crosses.len());
+    for r in met.crosses {
         let n = t.normal_near(p + d * r)?;
-        if n.dot(&d).abs() < tol::TANGENT {
+        if n.dot(&d).abs() < tol::TANGENT && !off(r) {
             return None;
         }
         out.push((r, n));
@@ -311,7 +334,8 @@ fn crossings(faces: &[RayFace], p: Point3, d: Vector3) -> Option<usize> {
             }
             RaySurface::Plane { origin, normal } => (*origin, *normal),
             other => {
-                for (t, _) in quadric_hits(other, p, d)? {
+                let clear = |q: Point3| matches!((f.locate)(q), Where::Outside);
+                for (t, _) in quadric_hits(other, p, d, &clear)? {
                     let q = p + d * t;
                     match (f.locate)(q) {
                         Where::Outside => continue,

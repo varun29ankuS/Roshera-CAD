@@ -37,17 +37,21 @@ pub(super) enum Piece {
 }
 use Piece::{Arc, Line};
 
-struct Rim {
-    name: &'static str,
-    section: &'static [Piece],
-    at: (f64, f64),
+pub(super) struct Rim {
+    pub name: &'static str,
+    pub section: &'static [Piece],
+    pub at: (f64, f64),
     before: f64,
     /// Size, volume with the rim rounded, volume with it chamfered.
-    sizes: &'static [(f64, f64, f64)],
+    pub sizes: &'static [(f64, f64, f64)],
 }
 
 pub(super) fn turned(m: &mut BRepModel, section: &[Piece]) -> SolidId {
-    let edges = section
+    turned_edges(m, edges_of(section))
+}
+
+pub(super) fn edges_of(section: &[Piece]) -> Vec<ProfileEdge> {
+    section
         .iter()
         .map(|p| match *p {
             Line(a, b, c, d) => ProfileEdge::Line {
@@ -62,7 +66,10 @@ pub(super) fn turned(m: &mut BRepModel, section: &[Piece]) -> SolidId {
                 ccw: to > from,
             },
         })
-        .collect();
+        .collect()
+}
+
+pub(super) fn turned_edges(m: &mut BRepModel, edges: Vec<ProfileEdge>) -> SolidId {
     let region = ProfileRegion {
         outer: ProfileLoop::Edges(edges),
         holes: Vec::new(),
@@ -173,7 +180,10 @@ fn every_pair_on_one_axis() {
 
 /// The number a refusal names as the largest that fits.
 pub(super) fn largest_named(why: &str) -> f64 {
-    let (_, tail) = why
+    // Riding a rim beyond its two faces, a round may be larger than they hold.
+    let ridden = why.split_once("riding the rim beyond, ");
+    let (_, tail) = ridden
+        .map_or(why, |(_, more)| more)
         .split_once("just under ")
         .unwrap_or_else(|| panic!("no size named: {why}"));
     let number: String = tail
@@ -331,7 +341,7 @@ fn a_wall_ends_where_its_blend_begins() {
 /// The bar with a chamfer of 1.5 and both of the chamfer's rims rounded by 0.5.
 const TWICE: f64 = 276.63462370;
 
-const RIMS: &[Rim] = &[
+pub(super) const RIMS: &[Rim] = &[
     Rim {
         name: "cylinder, flat",
         section: &[

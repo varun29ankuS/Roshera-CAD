@@ -13,6 +13,7 @@ use geometry_engine::operations::boolean_general::boolean;
 use geometry_engine::operations::transform::{transform_solid, TransformOptions};
 use geometry_engine::operations::{BooleanOp, BooleanOptions};
 use geometry_engine::primitives::topology_builder::{BRepModel, GeometryId, TopologyBuilder};
+use geometry_engine::queries::raycast::raycast_all_many;
 
 type Stack = Vec<([f64; 3], [f64; 3])>;
 
@@ -32,8 +33,8 @@ fn boxed(m: &mut BRepModel, lo: [f64; 3], hi: [f64; 3]) -> u32 {
     id
 }
 
-/// The stack and the ball, and what each `op` between them measures.
-fn measured(stack: &Stack, centre: Point3, r: f64, op: BooleanOp, turned: bool) -> f64 {
+/// What `op` makes of the stack and the ball, the ball first where `turned`.
+fn made(stack: &Stack, centre: Point3, r: f64, op: BooleanOp, turned: bool) -> (BRepModel, u32) {
     let mut m = BRepModel::new();
     let mut parts = stack.iter().map(|&(lo, hi)| (lo, hi));
     let (lo, hi) = parts.next().unwrap();
@@ -56,12 +57,11 @@ fn measured(stack: &Stack, centre: Point3, r: f64, op: BooleanOp, turned: bool) 
         "{op:?}: {:?}",
         c.errors
     );
-    m.mass_properties_for(id).unwrap().volume
+    (m, id)
 }
 
-#[test]
-fn a_ball_cut_by_a_stack_of_boxes_adds_up() {
-    let cases: Vec<(Stack, Point3, f64)> = vec![
+fn cases() -> Vec<(Stack, Point3, f64)> {
+    vec![
         (
             vec![
                 ([0.0, 3.0, 0.0], [3.0, 7.0, 3.0]),
@@ -94,9 +94,16 @@ fn a_ball_cut_by_a_stack_of_boxes_adds_up() {
             Point3::new(5.272349554008992, 5.356457690103958, 4.377928922424841),
             3.6705754093857195,
         ),
-    ];
-    for (k, (stack, centre, r)) in cases.iter().enumerate() {
-        let get = |op, turned| measured(stack, *centre, *r, op, turned);
+    ]
+}
+
+#[test]
+fn a_ball_cut_by_a_stack_of_boxes_adds_up() {
+    for (k, (stack, centre, r)) in cases().iter().enumerate() {
+        let get = |op, turned| {
+            let (mut m, id) = made(stack, *centre, *r, op, turned);
+            m.mass_properties_for(id).unwrap().volume
+        };
         let common = get(BooleanOp::Intersection, false);
         let united = get(BooleanOp::Union, false);
         let cut = get(BooleanOp::Difference, false);
@@ -107,5 +114,60 @@ fn a_ball_cut_by_a_stack_of_boxes_adds_up() {
             gaps.iter().all(|g| g.abs() < 1e-9 * united),
             "{k}: {gaps:?}"
         );
+    }
+}
+
+/// Straight at the ball from all round: its surface is met where the result
+/// still has it, and nowhere else. The faces have corners near the ball's
+/// poles, and one read 1.5 mm into a box as still there.
+#[test]
+fn a_ray_meets_the_ball_only_where_it_is_left() {
+    const RAYS: usize = 1500;
+    const FROM: f64 = 50.0;
+    let turn = PI * (3.0 - 5.0_f64.sqrt());
+    for (k, (stack, centre, r)) in cases().iter().enumerate() {
+        for (op, turned) in [
+            (BooleanOp::Union, false),
+            (BooleanOp::Intersection, false),
+            (BooleanOp::Difference, false),
+            (BooleanOp::Difference, true),
+        ] {
+            let (m, id) = made(stack, *centre, *r, op, turned);
+            let left_inside =
+                op == BooleanOp::Intersection || (op == BooleanOp::Difference && !turned);
+            let (mut rays, mut wanted) = (Vec::new(), Vec::new());
+            for i in 0..RAYS {
+                let z = 1.0 - (2.0 * i as f64 + 1.0) / RAYS as f64;
+                let (sin, cos) = (turn * i as f64).sin_cos();
+                let flat = (1.0 - z * z).sqrt();
+                let out = Vector3::new(flat * cos, flat * sin, z);
+                let at = *centre + out * *r;
+                let at = [at.x, at.y, at.z];
+                // How far inside the box that holds it best; below zero, outside all.
+                let depth = stack
+                    .iter()
+                    .map(|(lo, hi)| {
+                        (0..3)
+                            .map(|j| (at[j] - lo[j]).min(hi[j] - at[j]))
+                            .fold(f64::INFINITY, f64::min)
+                    })
+                    .fold(f64::NEG_INFINITY, f64::max);
+                if depth.abs() < 1e-6 {
+                    continue;
+                }
+                rays.push((*centre + out * FROM, -out));
+                wanted.push((at, depth));
+            }
+            let all = raycast_all_many(&m, id, &rays).expect("rays decided");
+            for (hits, (at, depth)) in all.iter().zip(wanted) {
+                let met = hits.iter().any(|h| (h.distance - (FROM - r)).abs() < 1e-7);
+                assert_eq!(
+                    met,
+                    (depth > 0.0) == left_inside,
+                    "stack {k}, {op:?}, turned {turned}: {at:?}, {depth} inside"
+                );
+                assert_eq!(hits.len() % 2, 0, "stack {k}, {op:?}: {at:?}");
+            }
+        }
     }
 }

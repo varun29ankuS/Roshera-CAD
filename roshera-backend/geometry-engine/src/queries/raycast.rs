@@ -82,6 +82,22 @@ struct RayRoot {
     on_carrier: bool,
 }
 
+/// Whether `p`, on the torus, is on the part of it round its tube's circle there and
+/// not on the part from across the axis. A tube wider than its circle comes over the
+/// axis; what is there is no foot of any point and on no face, and taken for one it
+/// put a second crossing on a round's face, the angle of the first.
+fn on_outer_sheet(ring: &Torus, p: Point3) -> bool {
+    if ring.major_radius >= ring.minor_radius {
+        return true;
+    }
+    let to = p - ring.center;
+    let axis = ring.axis.normalize().unwrap_or(ring.axis);
+    let high = to.dot(&axis);
+    let out = (to - axis * high).magnitude();
+    let off = |out: f64| (out.hypot(high) - ring.minor_radius).abs();
+    off(out - ring.major_radius) <= off(out + ring.major_radius)
+}
+
 /// Every crossing of the ray `o + t·d` (`d` unit) with `surface`, `t` any
 /// sign, or why there is no exact answer.
 fn surface_ray_roots(
@@ -92,8 +108,10 @@ fn surface_ray_roots(
     profile: Option<&[RevolutionSegment]>,
 ) -> Result<Vec<RayRoot>, &'static str> {
     if let Some(ts) = analytic_ray_ts(surface, o, d) {
+        let ring = surface.as_any().downcast_ref::<Torus>();
         return Ok(ts
             .into_iter()
+            .filter(|&t| ring.is_none_or(|ring| on_outer_sheet(ring, o + d * t)))
             .map(|t| RayRoot {
                 t,
                 uv: None,
@@ -1314,11 +1332,21 @@ pub(crate) fn raycast_all_in(
     origin: Point3,
     direction: Vector3,
 ) -> Result<Vec<RayHit>, RayUndecided> {
-    let model = cache.model;
-    let Ok(dir) = direction.normalize() else {
+    let Some(faces) = solid_faces(cache.model, solid_id) else {
         return Ok(vec![]);
     };
-    let Some(faces) = solid_faces(model, solid_id) else {
+    raycast_faces_in(cache, faces, origin, direction)
+}
+
+/// [`raycast_all_in`] for the faces given.
+pub(crate) fn raycast_faces_in(
+    cache: &FaceTrimCache<'_>,
+    faces: impl IntoIterator<Item = FaceId>,
+    origin: Point3,
+    direction: Vector3,
+) -> Result<Vec<RayHit>, RayUndecided> {
+    let model = cache.model;
+    let Ok(dir) = direction.normalize() else {
         return Ok(vec![]);
     };
     let mut hits = Vec::new();
@@ -2341,6 +2369,25 @@ mod tests {
     /// wall is a rational NURBS, unrotated and turned. A face whose surface
     /// the ray solver has no form for let the ray through (it then hit the
     /// face behind or nothing) -- or now says it cannot answer.
+    /// A ring whose tube is wider than its circle: a ray meets what is round the
+    /// circle, and not what comes over the axis from the other side.
+    #[test]
+    fn a_ray_meets_the_outside_of_a_tube_wider_than_its_circle() {
+        let ring = Torus::new(Point3::ORIGIN, Vector3::Z, 0.3, 2.0).expect("ring");
+        let d = Vector3::new(0.6, 0.5, -0.62).normalize().expect("way");
+        for aim in [[0.0, 0.0, 0.0], [0.1, -0.2, 0.7], [0.0, 0.05, 1.9]] {
+            let o = Point3::new(aim[0], aim[1], aim[2]) - d * 7.0;
+            let roots = surface_ray_roots(&ring, o, d, None, None).expect("closed form");
+            assert_eq!(roots.len(), 2, "{aim:?}");
+            for root in roots {
+                let p = o + d * root.t;
+                let (u, v) = ring.closest_point(&p, Tolerance::default()).expect("foot");
+                let foot = ring.point_at(u, v).expect("point");
+                assert!(foot.distance(&p) < 1e-9, "{aim:?}: {p:?} is not on it");
+            }
+        }
+    }
+
     #[test]
     fn a_ray_aimed_at_each_face_hits_it() {
         let mut report = Vec::new();

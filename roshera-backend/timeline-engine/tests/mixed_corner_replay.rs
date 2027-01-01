@@ -123,6 +123,51 @@ async fn an_event_without_the_choice_is_refused_as_it_was() {
     assert!((volume_of(&mut m) - 256.0).abs() < 1e-9);
 }
 
+/// Three radii at one corner of a block are one event: replay makes the same solid,
+/// its edges by the same names, and without the choice it is refused as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn three_radii_at_a_corner_replay_as_they_were_made() {
+    let names = |m: &BRepModel| {
+        let mut out: Vec<u128> = m
+            .edges
+            .iter()
+            .filter_map(|(id, _)| Some(m.edge_pid(id)?.as_u128()))
+            .collect();
+        out.sort_unstable();
+        out
+    };
+    let kept = std::sync::Mutex::new(Vec::new());
+    let (mut events, made) = record("fillet_edges", |m| {
+        let s = boxed(m, [0.0; 3], [9.0, 8.0, 7.0]);
+        let edges = at_origin(m);
+        assert_eq!(edges.len(), 3);
+        let radii = edges.iter().map(|e| e.0).zip([1.4, 0.7, 2.1]);
+        let options = FilletOptions {
+            fillet_type: FilletType::PerEdgeConstant(radii.collect()),
+            propagation: PropagationMode::None,
+            mixed_corner: MixedCornerShape::Hollow,
+            ..FilletOptions::default()
+        };
+        fillet_edges(m, s, edges.iter().map(|e| e.0).collect(), options).unwrap();
+        *kept.lock().unwrap() = names(m);
+        s
+    })
+    .await;
+    let mut m = BRepModel::new();
+    let outcome = rebuild_model_from_events(&mut m, &events);
+    assert_eq!(outcome.events_skipped, 0, "{:?}", outcome.first_failure);
+    let v = volume_of(&mut m);
+    assert!((v - made).abs() < 1e-9, "replayed {v}, made {made}");
+    assert_eq!(names(&m), *kept.lock().unwrap());
+
+    let p = params_of(&mut events, "fillet_edges").unwrap();
+    assert!(p.as_object_mut().unwrap().remove("mixed_corner").is_some());
+    let mut m = BRepModel::new();
+    let outcome = rebuild_model_from_events(&mut m, &events);
+    assert_eq!(outcome.events_skipped, 1, "only the fillet is refused");
+    assert!((volume_of(&mut m) - 504.0).abs() < 1e-9);
+}
+
 /// Editing the radius of a fillet given edge by edge, all at one radius, sets
 /// every edge; it is never dropped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

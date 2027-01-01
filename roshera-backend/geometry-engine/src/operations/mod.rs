@@ -24,9 +24,12 @@ pub mod extrude;
 mod face_move;
 pub mod fillet;
 mod fillet_clearance;
+mod fillet_order;
 pub mod fillet_robust;
+mod freeform_end;
 pub mod g2_blending;
 pub mod geometry_validity;
+pub mod height_field;
 pub mod loft;
 pub mod merge_coplanar;
 pub mod mixed_corner;
@@ -35,10 +38,18 @@ pub mod mould;
 mod narrow_face;
 pub mod nurbs_loft;
 pub mod offset;
+// The exact round of a straight edge between walls straight along it.
+mod parallel_walls;
+mod path_frames;
+pub mod path_sweep;
 pub mod pattern;
 pub mod profile_check;
 pub(crate) mod result_names;
 pub mod revolve;
+// A round beside a face too narrow for it: the ball rides the rim beyond.
+mod rim_ride;
+mod rolled;
+pub mod scaled_loft;
 // The shapes a blend can have square to its edge: conic and G2 sections.
 pub mod section_round;
 // One ball over a whole face: between two faces that do not touch, and full rounds.
@@ -50,6 +61,7 @@ mod set_back_smooth;
 mod slanted_end;
 pub mod sweep;
 pub mod thread;
+mod touching;
 pub mod transform;
 mod uneven_corner;
 mod varying_round;
@@ -84,6 +96,8 @@ pub mod edge_classification;
 // vertex corner classification (Smooth / ConvexCorner / ConcaveCorner
 // / Mixed / Cliff). Consumes the F2-α classification cache and feeds
 // F2-γ (setback computation) plus F3/F5 (spine + corner patches).
+// Which side is first along a smooth run of bevels, and how far in one can start.
+mod bevel_run;
 pub mod blend_graph;
 
 // F2-δ validation lifecycle: pre-flight `validate_can_apply` +
@@ -309,6 +323,25 @@ pub enum OperationError {
     /// disagreement is named; the model is left as it was (see
     /// [`profile_check`]).
     ProfileMismatch(Box<profile_check::ProfileCheck>),
+}
+
+/// Holds a solid an operation just made to the kernel's own validation; `what`
+/// is the operation, for the refusal.
+fn validate_made(
+    model: &crate::primitives::topology_builder::BRepModel,
+    solid: crate::primitives::solid::SolidId,
+    what: &str,
+) -> OperationResult<()> {
+    use crate::primitives::validation::{validate_solid_scoped, ValidationLevel};
+    let tolerance = crate::math::Tolerance::default();
+    let report = validate_solid_scoped(model, solid, tolerance, ValidationLevel::Standard);
+    if report.is_valid {
+        return Ok(());
+    }
+    Err(OperationError::InvalidBRep(format!(
+        "{what} result invalid: {:?}",
+        report.errors
+    )))
 }
 
 impl From<crate::math::MathError> for OperationError {

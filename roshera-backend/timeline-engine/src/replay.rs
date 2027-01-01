@@ -97,6 +97,7 @@ use geometry_engine::primitives::edge::EdgeId;
 use geometry_engine::primitives::face::FaceId;
 use geometry_engine::primitives::solid::SolidId;
 use geometry_engine::primitives::topology_builder::{BRepModel, GeometryId, TopologyBuilder};
+use geometry_engine::primitives::vertex::VertexId;
 use serde_json::Value;
 
 use crate::types::{Operation, TimelineEvent};
@@ -1747,6 +1748,71 @@ fn dispatch_generic(
             Ok(())
         }
 
+        // `POST /api/geometry/height_field`: made of nothing in the model, so
+        // the recorded parameters are the whole recipe.
+        "height_field" => {
+            use geometry_engine::operations::height_field::{height_field_solid, HeightField};
+            let bad = |reason: String| ReplayError::InvalidParameters {
+                kind: kind.to_string(),
+                reason,
+            };
+            let value = |key: &str| {
+                inner
+                    .get(key)
+                    .cloned()
+                    .ok_or_else(|| bad(format!("missing `{key}`")))
+            };
+            let triple = |key: &str| -> Result<[f64; 3], ReplayError> {
+                serde_json::from_value(value(key)?)
+                    .map_err(|e| bad(format!("malformed `{key}`: {e}")))
+            };
+            let numbers = |key: &str| -> Result<Vec<f64>, ReplayError> {
+                serde_json::from_value(value(key)?)
+                    .map_err(|e| bad(format!("malformed `{key}`: {e}")))
+            };
+            let (o, x, y) = (triple("origin")?, triple("x_axis")?, triple("y_axis")?);
+            let field = HeightField {
+                origin: Point3::new(o[0], o[1], o[2]),
+                x_axis: Vector3::new(x[0], x[1], x[2]),
+                y_axis: Vector3::new(y[0], y[1], y[2]),
+                size: serde_json::from_value(value("size")?)
+                    .map_err(|e| bad(format!("malformed `size`: {e}")))?,
+                knots_u: numbers("knots_u")?,
+                knots_v: numbers("knots_v")?,
+                heights: serde_json::from_value(value("heights")?)
+                    .map_err(|e| bad(format!("malformed `heights`: {e}")))?,
+            };
+            let new_solid = height_field_solid(model, &field, &Default::default())
+                .map_err(|e| kernel_err(kind, &e))?;
+            stamp_outputs(new_solid as u64, &recorded_outputs, id_remap);
+            Ok(())
+        }
+
+        // `POST /api/geometry/scaled_loft` and `.../path_sweep`: each made of
+        // nothing in the model, and recorded as the request it was.
+        "scaled_loft" => {
+            let loft = from_whole(kind, inner)?;
+            let new_solid = geometry_engine::operations::scaled_loft::scaled_loft(
+                model,
+                &loft,
+                &Default::default(),
+            )
+            .map_err(|e| kernel_err(kind, &e))?;
+            stamp_outputs(new_solid as u64, &recorded_outputs, id_remap);
+            Ok(())
+        }
+        "path_sweep" => {
+            let sweep = from_whole(kind, inner)?;
+            let made = geometry_engine::operations::path_sweep::path_sweep(
+                model,
+                &sweep,
+                &Default::default(),
+            )
+            .map_err(|e| kernel_err(kind, &e))?;
+            stamp_outputs(made.solid as u64, &recorded_outputs, id_remap);
+            Ok(())
+        }
+
         // `POST /api/geometry/shell` (and the AI executor's shell): hollow a
         // solid, opening `faces_to_remove`. The recorded list is the opening
         // AFTER the kernel's coplanar expansion, which re-expands to itself.
@@ -2140,6 +2206,11 @@ fn dispatch_generic(
                 reach,
                 bridge: recorded_bridge(kind, inner)?,
                 setback: inner.get("setback").and_then(Value::as_f64),
+                ride_rims: inner
+                    .get("ride_rims")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                holds_freeform: recorded_holds_freeform(inner),
                 ..FilletOptions::default()
             };
             // An event recorded before fillets reported what they built (no
@@ -2159,6 +2230,11 @@ fn dispatch_generic(
                     .copied()
                     .filter(|&e| legacy_fillet_had_room(model, e, &options.fillet_type))
                     .collect();
+                let had_room = if graceful_corner_skip {
+                    legacy_fillet_had_ends(model, had_room)
+                } else {
+                    had_room
+                };
                 // With none left the call failed, and was not recorded.
                 if !had_room.is_empty() && had_room.len() < edge_ids.len() {
                     keep_radii_of(&mut options.fillet_type, &had_room);
@@ -2246,6 +2322,7 @@ fn dispatch_generic(
                 propagation,
                 first_faces,
                 join_corners,
+                holds_freeform: recorded_holds_freeform(inner),
                 ..ChamferOptions::default()
             };
             let _faces =
@@ -3408,11 +3485,7 @@ fn legacy_fillet_had_room(model: &BRepModel, edge: EdgeId, fillet: &FilletType) 
             None => return true,
         },
         FilletType::PerEdgeProfile(radii) => match radii.get(&edge) {
-            Some(EdgeFilletProfile::Radius(BlendRadius::Constant(r))) => *r,
-            Some(EdgeFilletProfile::Radius(BlendRadius::Linear { start, end })) => start.max(*end),
-            Some(EdgeFilletProfile::Radius(BlendRadius::Variable(at))) => {
-                at.iter().map(|&(_, r)| r).fold(0.0, f64::max)
-            }
+            Some(EdgeFilletProfile::Radius(r)) => r.max_value().max(0.0),
             Some(EdgeFilletProfile::Chord(_)) | None => return true,
         },
         FilletType::Function(_) | FilletType::Chord(_) => return true,
@@ -3429,6 +3502,45 @@ fn legacy_fillet_had_room(model: &BRepModel, edge: EdgeId, fillet: &FilletType) 
         })
         .filter_map(|(_, e)| e.compute_arc_length(&model.curves, model.tolerance).ok())
         .all(|length| radius <= length)
+}
+
+/// Those of `edges` whose ends the kernels before 2026-12-04 could close. They
+/// looked for the face an edge ends on by its outer loop alone, so the corner of a
+/// pocket's mouth had none, and an edge rounded alone there was left out; what
+/// that leaves alone at another corner goes the same way.
+fn legacy_fillet_had_ends(model: &BRepModel, mut edges: Vec<EdgeId>) -> Vec<EdgeId> {
+    let meets = |edge: EdgeId, vertex: VertexId| {
+        let edge = model.edges.get(edge);
+        edge.is_some_and(|e| e.start_vertex == vertex || e.end_vertex == vertex)
+    };
+    let closed_by_an_outer_loop = |edge: EdgeId, vertex: VertexId| {
+        model.faces.iter().any(|(_, face)| {
+            let holds = |l| model.loops.get(l).is_some_and(|l| l.edges.contains(&edge));
+            let outer = model.loops.get(face.outer_loop);
+            !face.all_loops().into_iter().any(holds)
+                && outer.is_some_and(|l| l.edges.iter().any(|&e| meets(e, vertex)))
+        })
+    };
+    loop {
+        let kept: Vec<EdgeId> = edges
+            .iter()
+            .copied()
+            .filter(|&edge| {
+                let Some(e) = model.edges.get(edge) else {
+                    return true;
+                };
+                e.start_vertex == e.end_vertex
+                    || [e.start_vertex, e.end_vertex].into_iter().all(|v| {
+                        edges.iter().any(|&o| o != edge && meets(o, v))
+                            || closed_by_an_outer_loop(edge, v)
+                    })
+            })
+            .collect();
+        if kept.len() == edges.len() {
+            return kept;
+        }
+        edges = kept;
+    }
 }
 
 /// Leaves only the radii of `edges` in a fillet that gives one for each edge.
@@ -3479,6 +3591,24 @@ fn recorded_section(kind: &str, inner: &Value) -> Result<Section, ReplayError> {
     };
     let number = |key: &str| inner.get(key).and_then(Value::as_f64);
     Section::from_parts(name, number("rho"), number("center_radius")).map_err(refuse)
+}
+
+/// The request a step was recorded as, whole; what else the record holds is
+/// what was measured of the result.
+fn from_whole<T: serde::de::DeserializeOwned>(kind: &str, inner: &Value) -> Result<T, ReplayError> {
+    serde_json::from_value(inner.clone()).map_err(|e| ReplayError::InvalidParameters {
+        kind: kind.to_string(),
+        reason: e.to_string(),
+    })
+}
+
+/// Whether a blend was held to the freeform faces beside it: one recorded
+/// before that was measured was not, and is built as it was.
+fn recorded_holds_freeform(inner: &Value) -> bool {
+    inner
+        .get("holds_freeform")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 /// What a fillet did with the face between its edges.
@@ -4179,6 +4309,57 @@ mod tests {
             "three R20 corners: {after} vs {}",
             before - loss
         );
+    }
+
+    /// The kernel of that day left out the uprights of a pocket when it rounded
+    /// what it could: they end on an inner loop of the face above. Its document
+    /// opens with them sharp, though today's kernel rounds them.
+    /// Mutation proof: let `legacy_fillet_had_ends` keep every edge.
+    #[test]
+    fn a_legacy_fillet_event_leaves_a_pockets_uprights_sharp() {
+        use geometry_engine::math::Tolerance;
+        use geometry_engine::operations::extrude::{
+            extrude_profile_regions, ProfileLoop, ProfileRegion,
+        };
+        let square = |a: f64, b: f64| ProfileLoop::Polygon(vec![[a, a], [b, a], [b, b], [a, b]]);
+        let region = ProfileRegion {
+            outer: square(0.0, 200.0),
+            holes: vec![square(60.0, 140.0)],
+        };
+        let mut m = BRepModel::new();
+        let s = extrude_profile_regions(
+            &mut m,
+            Point3::ORIGIN,
+            Vector3::X,
+            Vector3::Y,
+            &[region],
+            50.0,
+            None,
+            Tolerance::default(),
+        )
+        .expect("a plate with a pocket");
+        let edges: Vec<EdgeId> = m
+            .edges
+            .iter()
+            .filter(|(_, e)| {
+                let at = |v| m.vertices.get_position(v).expect("a vertex");
+                let (a, b) = (at(e.start_vertex), at(e.end_vertex));
+                (a[2] - b[2]).abs() > 1.0
+            })
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(edges.len(), 8);
+        let before = m.calculate_solid_volume(s).expect("volume");
+        let replayed = |m: &mut BRepModel, extra| {
+            let ev = ctc01_fillet_event(s, &edges, extra);
+            let mut store = AssemblyStore::default();
+            apply_event(m, &mut store, &ev, &mut HashMap::new()).expect("it replays");
+            m.calculate_solid_volume(s).expect("volume")
+        };
+        let corner = 400.0 * (1.0 - std::f64::consts::FRAC_PI_4) * 50.0;
+        let skip = serde_json::json!({ "graceful_corner_skip": true });
+        let then = replayed(&mut m, skip);
+        assert!((then - (before - 4.0 * corner)).abs() < 1e-3, "{then}");
     }
 
     /// A REPORTED event (it carries `skipped_edges`) names only built edges;

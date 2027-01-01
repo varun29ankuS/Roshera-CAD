@@ -1176,7 +1176,7 @@ fn broaden_sweep_and_revolve_blend() {
     }
 
     let counts = table.render("BROADEN: sweep + revolve-with-blend");
-    gate(&counts, "BROADEN sweep + revolve-with-blend", 1);
+    gate(&counts, "BROADEN sweep + revolve-with-blend", 0);
 }
 
 /// Closed CCW `w×h` rectangle in the XY plane (z = 0).

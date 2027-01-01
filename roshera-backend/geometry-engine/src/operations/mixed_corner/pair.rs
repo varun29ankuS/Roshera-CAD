@@ -15,7 +15,7 @@ use super::close::{broken, finish, numeric, Work};
 use super::patch::{spline, ArcBasis, Trig};
 use super::rig::{angle_tol, Ring};
 use super::roll::{JOIN, SAME};
-use super::Unmade;
+use super::{Take, Unmade};
 use crate::math::{Point3, Vector3};
 use crate::operations::blend_graph::BlendVertexKind;
 use crate::operations::diagnostics::{BlendFailure, VertexBlendUnsupportedReason};
@@ -42,6 +42,30 @@ pub(crate) enum Blend {
         on_first: f64,
         on_other: f64,
     },
+}
+
+impl Blend {
+    /// How far in a bevel starts on `face`, one of its two.
+    pub(super) fn on(&self, face: FaceId) -> Option<f64> {
+        match *self {
+            Self::Round(_) => None,
+            Self::Bevel {
+                first, on_first, ..
+            } if first == face => Some(on_first),
+            Self::Bevel { on_other, .. } => Some(on_other),
+        }
+    }
+
+    /// How far in a bevel starts on the face across from `face`, one of its two.
+    pub(super) fn beside(&self, face: FaceId) -> Option<f64> {
+        match *self {
+            Self::Round(_) => None,
+            Self::Bevel {
+                first, on_other, ..
+            } if first == face => Some(on_other),
+            Self::Bevel { on_first, .. } => Some(on_first),
+        }
+    }
 }
 
 /// One of the two blends, seen in the section square to its edge.
@@ -303,17 +327,22 @@ fn mitred(arms: &[Arm; 2], along: Vector3, depth: Vector3) -> Result<Join, Unmad
 
 impl PairPlan {
     /// How much of `edge` the corner takes, and the size asked for.
-    fn takes(&self, edge: EdgeId) -> Option<(f64, f64)> {
+    pub(super) fn takes(&self, edge: EdgeId) -> Option<Take> {
+        let even = |need: f64, size: f64| Take {
+            need,
+            size,
+            slope: need / size,
+        };
         let size = |a: &Arm| a.radius.unwrap_or(a.c.max(a.s));
         let most = self.arms.iter().map(size).fold(0.0, f64::max);
         if edge == self.sharp {
             let foot = self.join.foot.dot(&self.along);
-            return Some((foot, most));
+            return Some(even(foot, most));
         }
         let arm = self.arms.iter().find(|a| a.edge == edge)?;
         let Join { top, low, .. } = &self.join;
         let far = top.dot(&arm.dir).max(low.dot(&arm.dir));
-        Some((far, size(arm)))
+        Some(even(far, size(arm)))
     }
 
     /// A face with a hole where the corner lies on it, off the two strips.
@@ -348,23 +377,9 @@ impl PairPlan {
         }
     }
 
-    /// The first of the corner's edges that the corners in `all` use up.
-    pub(super) fn crowded(&self, model: &BRepModel, all: &[PairPlan]) -> Option<Unmade> {
-        let own = [self.arms[0].edge, self.arms[1].edge, self.sharp];
-        own.into_iter().find_map(|e| {
-            let edge = model.edges.get(e)?;
-            let len = edge
-                .compute_arc_length(&model.curves, model.tolerance)
-                .ok()?;
-            let ends = [edge.start_vertex, edge.end_vertex];
-            let taken = all
-                .iter()
-                .filter(|p| ends.contains(&p.vertex))
-                .filter_map(|p| p.takes(e));
-            let (need, size) = taken.fold((0.0, 0.0_f64), |(n, s), (t, size)| (n + t, s.max(size)));
-            (need >= len - model.tolerance.distance())
-                .then(|| Unmade::new(no_room(e, len, need, size)))
-        })
+    /// The edges it takes a part of.
+    pub(super) fn edges(&self) -> [EdgeId; 3] {
+        [self.arms[0].edge, self.arms[1].edge, self.sharp]
     }
 
     pub(super) fn vertex(&self) -> VertexId {
@@ -468,8 +483,8 @@ impl PairPlan {
         if (far - near).dot(&dir) > w.model.tolerance.distance() {
             return Ok(());
         }
-        let (need, size) = self.takes(name).unwrap_or((0.0, 0.0));
-        let detail = no_room(name, far.dot(&dir), need, size);
+        let taken = self.takes(name).unwrap_or_default();
+        let detail = taken.no_room(name, far.dot(&dir));
         Err(OperationError::BlendFailed(Box::new(
             BlendFailure::VertexBlendUnsupported {
                 vertex: self.vertex,
@@ -564,13 +579,4 @@ impl Strip {
             old,
         })
     }
-}
-
-/// `need` of an edge `len` long; sizes scale together.
-fn no_room(edge: EdgeId, len: f64, need: f64, size: f64) -> String {
-    let fits = if need > 0.0 { size * len / need } else { 0.0 };
-    format!(
-        "the blends at the ends of edge {edge} need {need:.4} of it and it is {len:.4} long: the \
-         largest size that fits is just under {fits:.4}"
-    )
 }

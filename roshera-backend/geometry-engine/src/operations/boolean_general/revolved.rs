@@ -131,7 +131,13 @@ pub(crate) fn ray(s: &AnalyticSurface, p: Point3, d: Vector3) -> Option<Vec<(f64
         return Some(Vec::new());
     };
     let roots = match along_line(frame, meridian, p, d) {
-        None => super::csi::ray_torus(p, d, s)?,
+        None => {
+            let met = super::csi::ray_torus(p, d, s);
+            if !met.touches.is_empty() {
+                return None;
+            }
+            met.crosses
+        }
         Some([a, b, c]) => {
             let near = -b / (2.0 * a);
             if near.is_finite()

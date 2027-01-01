@@ -2,14 +2,14 @@
 // test framework's failure mechanism; the workspace production deny stands.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! The general boolean on a part with a face it cannot cut, cut clear of that
-//! face: the face goes into the result as it was, and only a cut that reaches
-//! it is refused.
+//! The general boolean on a part with a freeform face, cut clear of that face:
+//! the face goes into the result as it was, and only a cut that reaches it
+//! changes it.
 
 use std::f64::consts::PI;
 
 use geometry_engine::math::{Matrix4, Point3, Tolerance, Vector3};
-use geometry_engine::operations::boolean_general::{self, GeneralBooleanError};
+use geometry_engine::operations::boolean_general;
 use geometry_engine::operations::extrude::{extrude_profile_regions, ProfileLoop, ProfileRegion};
 use geometry_engine::operations::transform::{transform_solid, TransformOptions};
 use geometry_engine::operations::{BooleanOp, BooleanOptions};
@@ -266,21 +266,30 @@ fn a_deep_bore_between_spline_sides_is_placed_by_its_mouth() {
     assert!((v - want).abs() <= 1e-9 * want, "volume {v}, want {want}");
 }
 
+/// The rod's disc as far as the side, by strips along `x` and the midpoint
+/// rule.
 #[test]
-fn a_hole_through_the_spline_side_is_refused() {
+fn a_hole_through_the_spline_side_is_cut() {
+    const STEPS: usize = 400_000;
+    let side = |t: f64| {
+        let u = 1.0 - t;
+        40.0 * u * u * u + 165.0 * t * u * u + 90.0 * t * t * u + 40.0 * t * t * t
+    };
+    let step = PI / STEPS as f64;
+    let area: f64 = (0..STEPS)
+        .map(|k| {
+            let (sin, cos) = (-0.5 * PI + step * (k as f64 + 0.5)).sin_cos();
+            let (x, half) = (41.0, 5.0 * cos);
+            let end = side((15.0 + 5.0 * sin) / 30.0);
+            ((x + half).min(end) - (x - half)).max(0.0) * half * step
+        })
+        .sum();
     let mut m = BRepModel::new();
     let a = plate(&mut m);
     let b = rod(&mut m, 41.0, 15.0);
-    let got = boolean_general::boolean(
-        &mut m,
-        a,
-        b,
-        BooleanOp::Difference,
-        BooleanOptions::default(),
-    );
-    assert!(
-        matches!(got, Err(GeneralBooleanError::UnsupportedSurface { .. })),
-        "{got:?}"
-    );
-    assert!((volume(&m, a) - PLATE).abs() <= 1e-9 * PLATE);
+    let options = BooleanOptions::default();
+    let got = boolean_general::boolean(&mut m, a, b, BooleanOp::Difference, options).unwrap();
+    let (v, want) = (volume(&m, got), PLATE - 10.0 * area);
+    assert!((v - want).abs() <= 1e-7 * want, "volume {v}, want {want}");
+    assert!(m.ground_truth(got).unwrap().certificate.is_sound());
 }

@@ -1,10 +1,11 @@
 //! Rounds and bevels of a closed rim between two faces turned about one axis:
-//! any two of a plane square to it, a cylinder, a cone, a sphere and a torus.
+//! any two of a plane square to it, a cylinder, a cone, a sphere, a torus and any
+//! other curve turned about it ([`meridian`]).
 //!
 //! All of it lies in the half-plane from the axis outward, where each face is a
-//! line or an arc and the rim one point. A ball rolled round the rim keeps to
-//! the lines and arcs its radius away from the two; where they cross is its
-//! centre, and the feet of that on the faces are where it touches them. Turned
+//! line, an arc or that curve, and the rim one point. A ball rolled round the rim
+//! keeps to the lines and arcs its radius away from the two; where they cross is
+//! its centre, and the feet of that on the faces are where it touches them. Turned
 //! about the axis its arc is a torus, or a sphere where the centre is on the
 //! axis. A bevel is the line between two feet, and turns into a cone, a cylinder
 //! or a flat ring. All exact, so one section serves every pair.
@@ -22,6 +23,7 @@ use crate::math::{Point3, Tolerance, Vector3};
 use crate::primitives::curve::{Arc, Circle, Curve, Line, ParameterRange};
 use crate::primitives::edge::{Edge, EdgeId, EdgeOrientation};
 use crate::primitives::face::{Face, FaceId};
+use crate::primitives::fillet_surfaces::straight_round;
 use crate::primitives::r#loop::{Loop, LoopId, LoopType};
 use crate::primitives::surface::{
     Cone, Cylinder, Plane, Sphere, Surface, SurfaceOfRevolution, Torus,
@@ -29,6 +31,14 @@ use crate::primitives::surface::{
 use crate::primitives::topology_builder::BRepModel;
 use crate::primitives::vertex::VertexId;
 use std::f64::consts::{PI, TAU};
+
+mod leaning;
+mod meridian;
+mod open;
+
+pub(super) use leaning::{round_fits, round_part, round_whole};
+use meridian::{rolled, Meridian};
+pub(super) use open::{ball_arc, blend_part};
 
 /// What to make of a rim, the first of two faces first.
 #[derive(Debug, Clone, Copy)]
@@ -105,14 +115,15 @@ fn turned(a: P) -> P {
 }
 
 /// The curve a face is in the half-plane, through the rim.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Track {
     Line,
     Arc { centre: P, radius: f64 },
+    Curve(Meridian),
 }
 
 /// One of the two faces at a rim.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Side {
     face: FaceId,
     track: Track,
@@ -124,38 +135,45 @@ struct Side {
 }
 
 impl Side {
-    /// The place `s` along the track from the rim.
-    fn at(&self, s: f64) -> P {
-        match self.track {
-            Track::Line => add(self.rim, self.into, s),
-            Track::Arc { centre, radius } => {
-                let (sin, cos) = (s / radius).sin_cos();
+    /// The place of the track `d` straight across from the rim, if it goes there.
+    fn across(&self, d: f64) -> Option<P> {
+        match &self.track {
+            Track::Line => Some(add(self.rim, self.into, d)),
+            &Track::Arc { centre, radius } => {
+                let half = 0.5 * d / radius;
+                if half >= 1.0 {
+                    return None;
+                }
+                let (sin, cos) = (2.0 * half.asin()).sin_cos();
                 let along = add(centre, self.into, radius * sin);
-                add(along, sub(self.rim, centre), cos)
+                Some(add(along, sub(self.rim, centre), cos))
             }
+            Track::Curve(m) => m.across(d),
         }
     }
 
     /// How far along the track from the rim the place nearest `q` is.
     fn travel(&self, q: P) -> f64 {
-        match self.track {
+        match &self.track {
             Track::Line => dot(sub(q, self.rim), self.into),
-            Track::Arc { centre, radius } => {
+            &Track::Arc { centre, radius } => {
                 let (from, to) = (sub(self.rim, centre), sub(q, centre));
                 let turn = (dot(to, self.into) * radius).atan2(dot(to, from));
                 radius * turn.rem_euclid(TAU)
             }
+            Track::Curve(m) => m.travel(q),
         }
     }
 
     /// Out of the solid, at a place `q` of the track.
     fn normal_at(&self, q: P) -> P {
-        match self.track {
+        match &self.track {
             Track::Line => self.normal,
-            Track::Arc { centre, radius } => {
+            &Track::Arc { centre, radius } => {
                 let away = self.bulge(centre) / radius;
                 add([0.0, 0.0], sub(q, centre), away)
             }
+            Track::Curve(m) => m.normal_at(q).unwrap_or(self.normal),
         }
     }
 
@@ -164,26 +182,28 @@ impl Side {
         dot(self.normal, sub(self.rim, centre)).signum()
     }
 
-    /// The track of the centre of a ball that touches the face, `by` along the
-    /// normal. `None` where the ball is too big for an arc.
-    fn offset(&self, by: f64) -> Option<(Track, P)> {
+    /// Where the centre of a ball that touches the face can be, `by` along the
+    /// normal. `None` where the ball is too big for an arc, or the face is a curve.
+    fn offset(&self, by: f64) -> Option<Offset> {
         match self.track {
-            Track::Line => Some((Track::Line, add(self.rim, self.normal, by))),
+            Track::Line => Some(Offset::Line(add(self.rim, self.normal, by))),
             Track::Arc { centre, radius } => {
                 let radius = radius + by * self.bulge(centre);
-                (radius > 0.0).then_some((Track::Arc { centre, radius }, self.rim))
+                (radius > 0.0).then_some(Offset::Arc(centre, radius))
             }
+            Track::Curve(_) => None,
         }
     }
 
     /// Where the ball around `c`, `by` along the normal, touches the face.
-    fn foot(&self, c: P, by: f64) -> P {
+    fn foot(&self, c: P, by: f64) -> Option<P> {
         match self.track {
-            Track::Line => add(c, self.normal, -by),
+            Track::Line => Some(add(c, self.normal, -by)),
             Track::Arc { centre, radius } => {
                 let out = sub(c, centre);
-                add(centre, out, radius / length(out))
+                Some(add(centre, out, radius / length(out)))
             }
+            Track::Curve(_) => None,
         }
     }
 }
@@ -257,12 +277,16 @@ impl Rim {
     fn ball(&self, r: f64) -> Option<Section> {
         let by = if self.raised { -r } else { r };
         let [a, b] = &self.sides;
-        let centre = meet(a.offset(by)?, b.offset(by)?, [a, b])?;
+        let (centre, feet) = if [a, b].iter().any(|s| matches!(s.track, Track::Curve(_))) {
+            rolled([a, b], by, self.tol)?
+        } else {
+            let centre = meet(a.offset(by)?, b.offset(by)?, [a, b])?;
+            (centre, [a.foot(centre, by)?, b.foot(centre, by)?])
+        };
         // Past the axis the ball would touch the other side of the faces too.
         if centre[0] < -self.tol {
             return None;
         }
-        let feet = [a.foot(centre, by), b.foot(centre, by)];
         // The arc between the feet, on the side of the rim, may come nearer to the
         // axis than either.
         let [from, to] = feet.map(|f| sub(f, centre));
@@ -284,18 +308,8 @@ impl Rim {
     fn bevel(&self, reach: [f64; 2]) -> Option<Section> {
         let mut feet = [[0.0; 2]; 2];
         for ((foot, side), d) in feet.iter_mut().zip(&self.sides).zip(reach) {
-            // A distance is straight across, on an arc as on a line.
-            let s = match side.track {
-                Track::Line => d,
-                Track::Arc { radius, .. } => {
-                    let half = 0.5 * d / radius;
-                    if half >= 1.0 {
-                        return None;
-                    }
-                    2.0 * radius * half.asin()
-                }
-            };
-            *foot = side.at(s);
+            // A distance is straight across, on a curve as on a line.
+            *foot = side.across(d)?;
         }
         self.cuts(feet)
     }
@@ -315,13 +329,14 @@ impl Rim {
             n,
             inside * angle.sin(),
         );
-        let t = match b.track {
+        let t = match &b.track {
+            Track::Curve(m) => return self.cuts([from, m.meets(from, ray)?]),
             Track::Line => {
                 let across = cross(ray, b.into);
                 let t = cross(sub(b.rim, from), b.into) / across;
                 (t.is_finite() && t > 0.0).then_some(t)
             }
-            Track::Arc { centre, radius } => {
+            &Track::Arc { centre, radius } => {
                 let d = sub(from, centre);
                 let half = dot(d, ray);
                 let root = (half * half - dot(d, d) + radius * radius).sqrt();
@@ -353,37 +368,26 @@ impl Rim {
     }
 }
 
+/// Where the centre of a ball that touches a face can be.
+#[derive(Debug, Clone, Copy)]
+enum Offset {
+    /// The line through this place, along the face's own.
+    Line(P),
+    Arc(P, f64),
+}
+
 /// Where two offset tracks cross: of the crossings, the one that comes from the
 /// rim as the ball grows from nothing.
-fn meet(a: (Track, P), b: (Track, P), sides: [&Side; 2]) -> Option<P> {
+fn meet(a: Offset, b: Offset, sides: [&Side; 2]) -> Option<P> {
     match (a, b) {
-        ((Track::Line, p), (Track::Line, q)) => {
+        (Offset::Line(p), Offset::Line(q)) => {
             let [u, v] = sides.map(|s| s.into);
             let t = cross(sub(q, p), v) / cross(u, v);
             t.is_finite().then(|| add(p, u, t))
         }
-        ((Track::Line, p), (Track::Arc { centre, radius }, _)) => {
-            line_and_arc(p, sides[0], centre, radius)
-        }
-        ((Track::Arc { centre, radius }, _), (Track::Line, p)) => {
-            line_and_arc(p, sides[1], centre, radius)
-        }
-        (
-            (
-                Track::Arc {
-                    centre: c1,
-                    radius: r1,
-                },
-                _,
-            ),
-            (
-                Track::Arc {
-                    centre: c2,
-                    radius: r2,
-                },
-                _,
-            ),
-        ) => {
+        (Offset::Line(p), Offset::Arc(centre, radius)) => line_and_arc(p, sides[0], centre, radius),
+        (Offset::Arc(centre, radius), Offset::Line(p)) => line_and_arc(p, sides[1], centre, radius),
+        (Offset::Arc(c1, r1), Offset::Arc(c2, r2)) => {
             let between = sub(c2, c1);
             let l = length(between);
             let u = [between[0] / l, between[1] / l];
@@ -420,17 +424,20 @@ fn numeric(e: impl std::fmt::Display) -> OperationError {
 /// sphere have no one axis.
 fn axis_of(surface: &dyn Surface) -> Option<(Point3, Vector3)> {
     let any = surface.as_any();
-    if let Some(c) = any.downcast_ref::<Cylinder>() {
-        Some((c.origin, c.axis))
+    if let Some((on, axis, _)) = straight_round(surface) {
+        Some((on, axis))
     } else if let Some(c) = any.downcast_ref::<Cone>() {
         Some((c.apex, c.axis))
+    } else if let Some(t) = any.downcast_ref::<Torus>() {
+        Some((t.center, t.axis))
     } else {
-        any.downcast_ref::<Torus>().map(|t| (t.center, t.axis))
+        let turned = any.downcast_ref::<SurfaceOfRevolution>()?;
+        Some((turned.axis_origin, turned.axis_direction))
     }
 }
 
-/// Reads a closed rim: nothing where it is not one between two faces about one
-/// axis.
+/// Reads a rim, all of one or a part: nothing where it is not one between two
+/// faces about one axis.
 fn read(
     model: &BRepModel,
     id: EdgeId,
@@ -438,9 +445,6 @@ fn read(
     tol: Tolerance,
 ) -> OperationResult<Option<Rim>> {
     let edge = model.edges.get(id).ok_or_else(|| missing("an edge"))?;
-    if !edge.is_loop() {
-        return Ok(None);
-    }
     let mut surfaces: [Option<&dyn Surface>; 2] = [None; 2];
     for (s, f) in surfaces.iter_mut().zip(faces) {
         let face = model.faces.get(f).ok_or_else(|| missing("a face"))?;
@@ -484,7 +488,7 @@ fn read(
         [(d - axis * h).magnitude(), h]
     };
     let rim = at(corner);
-    // A circle about the axis all the way round.
+    // A circle about the axis from end to end.
     const LOOKS: usize = 8;
     for i in 1..LOOKS {
         let p = edge.evaluate(i as f64 / LOOKS as f64, &model.curves)?;
@@ -506,27 +510,30 @@ fn read(
             return Ok(None);
         };
         // Exactly square to the track; which way out is the face's own.
-        let square = match track {
+        let square = match &track {
             Track::Line => line_normal(surface, axis, rim, centre),
-            Track::Arc { centre, radius } => {
+            &Track::Arc { centre, radius } => {
                 let spoke = sub(rim, centre);
                 [spoke[0] / radius, spoke[1] / radius]
             }
+            Track::Curve(m) => turned(m.at_rim().ok_or_else(|| missing("a direction"))?),
         };
         let n = get_face_oriented_normal(model, face, &middle)?;
         let normal = facing(square, plane(n));
         seen.push((face, track, rim, normal, n));
     }
-    let [first, second] = seen[..] else {
+    let [first, second] = &seen[..] else {
         return Ok(None);
     };
     // The two faces go round the rim opposite ways: where one of them lies says
-    // where the other does.
+    // where the other does. A face beside part of a rim may be wider than the
+    // circle, on both sides of it.
     let round = axis.cross(&here);
-    let told = [(first, 1.0), (second, -1.0)].into_iter().find_map(
+    let whole = [(first, 1.0), (second, -1.0)];
+    let told = whole.into_iter().filter(|_| edge.is_loop()).find_map(
         |((face, track, rim, normal, n), turn)| {
             let into = lies(
-                model, face, edge, id, track, rim, normal, out, axis, &at, tol,
+                model, *face, edge, id, track, *rim, *normal, out, axis, &at, tol,
             )?;
             Some(round * (turn * dot(plane(n.cross(&round)), into).signum()))
         },
@@ -536,12 +543,21 @@ fn read(
         None => signed_tangent_of_two(model, id, faces, [first.4, second.4], &middle)?,
     };
     let [a, b] =
-        [(first, along), (second, -along)].map(|((face, track, rim, normal, n), along)| Side {
-            face,
-            track,
-            rim,
-            normal,
-            into: facing(turned(normal), plane(n.cross(&along))),
+        [(first, along), (second, -along)].map(|((face, track, rim, normal, n), along)| {
+            let into = facing(turned(*normal), plane(n.cross(&along)));
+            let mut track = track.clone();
+            if let Track::Curve(m) = &mut track {
+                let runs = m.at_rim().unwrap_or(into);
+                m.way = dot(runs, into).signum();
+                m.left = dot(turned(runs), *normal).signum();
+            }
+            Side {
+                face: *face,
+                track,
+                rim: *rim,
+                normal: *normal,
+                into,
+            }
         });
     // How far the second face turns away from going straight on.
     let lean = dot(b.into, a.normal);
@@ -580,7 +596,7 @@ fn lies(
     face: FaceId,
     rim_edge: &Edge,
     id: EdgeId,
-    track: Track,
+    track: &Track,
     rim: P,
     normal: P,
     out: Vector3,
@@ -648,8 +664,8 @@ fn track_of(
         let rim = add(centre, spoke, radius / length(spoke));
         Some((Track::Arc { centre, radius }, rim))
     };
-    if let Some(c) = any.downcast_ref::<Cylinder>() {
-        return (aligned(c.axis) && on_axis(c.origin)).then_some((Track::Line, [c.radius, rim[1]]));
+    if let Some((on, axis, radius)) = straight_round(surface) {
+        return (aligned(axis) && on_axis(on)).then_some((Track::Line, [radius, rim[1]]));
     }
     if let Some(c) = any.downcast_ref::<Cone>() {
         if !(aligned(c.axis) && on_axis(c.apex)) {
@@ -670,6 +686,13 @@ fn track_of(
             .then(|| arc([t.major_radius, height(t.center)], t.minor_radius))
             .flatten();
     }
+    if let Some(t) = any.downcast_ref::<SurfaceOfRevolution>() {
+        if !(aligned(t.axis_direction) && on_axis(t.axis_origin)) {
+            return None;
+        }
+        let (curve, rim) = Meridian::of(t, (centre, axis), rim, tol.distance())?;
+        return Some((Track::Curve(curve), rim));
+    }
     let plane = effective_plane(surface, &tol)?;
     let h = (plane.origin - centre).dot(&plane.normal) / axis.dot(&plane.normal);
     aligned(plane.normal).then_some((Track::Line, [rim[0], h]))
@@ -684,7 +707,7 @@ fn cone_line(cone: &Cone, rim: P, tip: P) -> P {
 /// Square to the line a plane, a cylinder or a cone is in the half-plane.
 fn line_normal(surface: &dyn Surface, axis: Vector3, rim: P, centre: Point3) -> P {
     let any = surface.as_any();
-    if any.is::<Cylinder>() {
+    if straight_round(surface).is_some() {
         [1.0, 0.0]
     } else if let Some(c) = any.downcast_ref::<Cone>() {
         let tip = [0.0, (c.apex - centre).dot(&axis)];
@@ -701,7 +724,8 @@ pub(super) type Moves<'a> = &'a dyn Fn(EdgeId, FaceId) -> f64;
 impl Rim {
     /// How far along each face the blend can go before it meets something.
     fn room(&self, model: &BRepModel, moves: Moves<'_>) -> [f64; 2] {
-        self.sides.map(|side| {
+        [0, 1].map(|k| {
+            let side = &self.sides[k];
             let mut least = f64::INFINITY;
             for id in boundary(model, side.face) {
                 let Some(edge) = model.edges.get(id).filter(|_| id != self.edge) else {
@@ -726,6 +750,11 @@ impl Rim {
         for ((side, foot), room) in self.sides.iter().zip(section.feet).zip(room) {
             if side.travel(foot) >= room - self.tol {
                 return Err(Unfit::NoRoom(side.face));
+            }
+            if let (Track::Curve(m), Some((centre, r))) = (&side.track, section.ball) {
+                if !m.clear_of(centre, r, room, self.tol) {
+                    return Err(Unfit::TooBig);
+                }
             }
         }
         Ok(section)
@@ -813,6 +842,22 @@ fn boundary(model: &BRepModel, face: FaceId) -> Vec<EdgeId> {
         .collect()
 }
 
+/// The closed rim `edge`, or why it cannot be blended.
+fn whole(
+    model: &BRepModel,
+    edge: EdgeId,
+    faces: [FaceId; 2],
+    tol: Tolerance,
+) -> OperationResult<Rim> {
+    let closed = model.edges.get(edge).is_some_and(Edge::is_loop);
+    let rim = if closed {
+        read(model, edge, faces, tol)?
+    } else {
+        None
+    };
+    rim.ok_or_else(|| not_coaxial(model, edge, faces))
+}
+
 /// Whether a blend of `size` fits on the closed rim `edge`, others of the call
 /// moving its faces' boundaries by `moves`. An error says why not, and the
 /// largest that does.
@@ -824,7 +869,7 @@ pub(super) fn check(
     moves: Moves<'_>,
     tol: Tolerance,
 ) -> OperationResult<()> {
-    let rim = read(model, edge, faces, tol)?.ok_or_else(|| not_coaxial(model, edge, faces))?;
+    let rim = whole(model, edge, faces, tol)?;
     rim.fitted(model, size, rim.room(model, moves)).map(|_| ())
 }
 
@@ -837,7 +882,7 @@ pub(super) fn reach(
     face: FaceId,
     tol: Tolerance,
 ) -> Option<f64> {
-    let rim = read(model, edge, faces, tol).ok().flatten()?;
+    let rim = whole(model, edge, faces, tol).ok()?;
     let feet = rim.section(size)?.feet;
     let k = faces.iter().position(|f| *f == face)?;
     Some(rim.sides[k].travel(feet[k]))
@@ -851,8 +896,8 @@ fn not_coaxial(model: &BRepModel, edge: EdgeId, faces: [FaceId; 2]) -> Operation
             .map_or("nothing", |s| s.type_name())
     });
     OperationError::NotImplemented(format!(
-        "a blend of closed edge {edge}: its two faces, a {a} and a {b}, are not planes, \
-         cylinders, cones, spheres or tori about one axis"
+        "a blend of closed edge {edge}: its two faces, a {a} and a {b}, are not turned about one \
+         axis"
     ))
 }
 
@@ -864,16 +909,12 @@ pub(super) fn blend(
     size: Size,
     tol: Tolerance,
 ) -> OperationResult<FaceId> {
-    let rim = read(model, edge, faces, tol)?.ok_or_else(|| not_coaxial(model, edge, faces))?;
+    let rim = whole(model, edge, faces, tol)?;
     if let Size::Shaped { section, .. } = size {
-        if rim
-            .sides
-            .iter()
-            .any(|s| matches!(s.track, Track::Arc { .. }))
-        {
+        if rim.sides.iter().any(|s| !matches!(s.track, Track::Line)) {
             return Err(OperationError::NotImplemented(format!(
                 "a {} section round a rim is made between planes, cylinders and cones: a face at \
-                 edge {edge} is a sphere or a torus. A circular one can be made there",
+                 edge {edge} bends along the axis. A circular one can be made there",
                 section.name()
             )));
         }
@@ -883,7 +924,7 @@ pub(super) fn blend(
 
     // The rim's vertex moves along the seam that starts there; the other face
     // gets one of its own.
-    let seams = rim.sides.map(|s| seams_at(model, s.face, edge, rim.vertex));
+    let seams = [0, 1].map(|k| seams_at(model, rim.sides[k].face, edge, rim.vertex));
     let keeps = usize::from(seams[0].is_empty() && !seams[1].is_empty());
     let mut vertices = [rim.vertex; 2];
     for (k, foot) in section.feet.into_iter().enumerate() {

@@ -16,12 +16,15 @@ use crate::operations::boolean_general::tol;
 use crate::primitives::curve::Curve;
 use crate::primitives::edge::EdgeId;
 use crate::primitives::face::FaceId;
+use crate::primitives::fillet_surfaces::VariableRadiusFillet;
 use crate::primitives::shell::ShellId;
 use crate::primitives::solid::SolidId;
-use crate::primitives::surface::Surface;
+use crate::primitives::surface::{GeneralNurbsSurface, Surface};
 use crate::primitives::topology_builder::BRepModel;
 use crate::primitives::vertex::VertexId;
+use crate::queries::raycast::{raycast_faces_in, FaceTrimCache};
 use crate::tessellation::surface::FaceMembership;
+use rayon::prelude::*;
 use std::sync::OnceLock;
 
 /// Where a point sits relative to a solid.
@@ -175,9 +178,78 @@ struct IndexedFace<'m> {
     /// first time a point's foot is judged on it; `None` for a freeform
     /// surface, or loops that reader refuses.
     domain: OnceLock<Option<Domain<'m>>>,
+    /// Boxes a spline surface lies in, by its control points; none on any other.
+    boxes: Vec<[Point3; 2]>,
+}
+
+/// The boxes round the control points of stretches of a spline surface along its longer
+/// way, which hold it; none where a weight of it is not positive, or it is no spline.
+fn spline_boxes(surface: &dyn Surface) -> Vec<[Point3; 2]> {
+    const MOST: usize = 32;
+    // A rolled round is a spline as well.
+    let any = surface.as_any();
+    let plain = any.downcast_ref::<GeneralNurbsSurface>().map(|s| &s.nurbs);
+    let round = || any.downcast_ref::<VariableRadiusFillet>().map(|s| &s.nurbs);
+    let Some(spline) = plain.or_else(round) else {
+        return Vec::new();
+    };
+    let weights = &spline.weights;
+    if !weights.iter().flatten().all(|w| *w > 0.0) {
+        return Vec::new();
+    }
+    let rows = spline.control_points.len();
+    let columns = spline.control_points.first().map_or(0, Vec::len);
+    let by_rows = rows >= columns;
+    let (many, degree) = if by_rows {
+        (rows, spline.degree_u)
+    } else {
+        (columns, spline.degree_v)
+    };
+    let spans = many.saturating_sub(degree);
+    if spans == 0 {
+        return Vec::new();
+    }
+    // The part of the surface over a span is held by `degree + 1` points from it on.
+    let long = spans.div_ceil(MOST);
+    (0..spans)
+        .step_by(long)
+        .map(|from| {
+            let held = from..=((from + long).min(spans) - 1 + degree);
+            let mut low = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+            let mut high = -low;
+            let mut take = |q: &Point3| {
+                low = Point3::new(low.x.min(q.x), low.y.min(q.y), low.z.min(q.z));
+                high = Point3::new(high.x.max(q.x), high.y.max(q.y), high.z.max(q.z));
+            };
+            if by_rows {
+                spline.control_points[held]
+                    .iter()
+                    .flatten()
+                    .for_each(&mut take);
+            } else {
+                let rows = spline.control_points.iter();
+                rows.flat_map(|row| &row[held.clone()]).for_each(&mut take);
+            }
+            [low, high]
+        })
+        .collect()
 }
 
 impl<'m> IndexedFace<'m> {
+    /// No point of the surface is nearer to `p` than this, seen from [`Self::boxes`].
+    fn no_nearer(&self, p: Point3) -> Option<f64> {
+        let off = |low: f64, high: f64, x: f64| (low - x).max(x - high).max(0.0);
+        let to = |[low, high]: &[Point3; 2]| {
+            let (x, y, z) = (
+                off(low.x, high.x, p.x),
+                off(low.y, high.y, p.y),
+                off(low.z, high.z, p.z),
+            );
+            (x * x + y * y + z * z).sqrt()
+        };
+        self.boxes.iter().map(to).reduce(f64::min)
+    }
+
     /// Whether `foot`, the face's surface at `(u, v)`, is on the face.
     ///
     /// The loops themselves say, where the surface is a plane, cylinder,
@@ -249,6 +321,7 @@ impl<'m> BoundaryIndex<'m> {
                     surface,
                     membership: FaceMembership::new(face, model),
                     domain: OnceLock::new(),
+                    boxes: spline_boxes(surface),
                 });
             }
         }
@@ -300,11 +373,18 @@ impl<'m> BoundaryIndex<'m> {
         // Every face foot, `(face, u, v)`: judged on its face or off it at the
         // end of this function, nearest first.
         let mut feet: Vec<(usize, f64, f64)> = Vec::new();
+        // The spline faces, whose feet take a search, and how near each could be: searched
+        // only when nothing nearer than that is met.
+        let mut later: Vec<(f64, usize)> = Vec::new();
         // The nearest point that is not a face foot (a held cone apex, an
         // edge, a vertex), kept apart for that judgement.
         let mut other: Option<NearestBoundary> = None;
 
         for (index, face) in self.faces.iter().enumerate() {
+            if let Some(least) = (!exact).then(|| face.no_nearer(p)).flatten() {
+                later.push((least, index));
+                continue;
+            }
             let (u, v) = match face.surface.closest_point(&p, model.tolerance()) {
                 Ok(uv) => uv,
                 Err(_) => continue,
@@ -476,19 +556,39 @@ impl<'m> BoundaryIndex<'m> {
         // trims asked only of a foot near a chord (elsewhere the polygons
         // are right), until one is on its face.
         let bound = other.map_or(f64::INFINITY, |o| o.distance);
-        let mut ranked: Vec<(f64, usize, f64, f64, Point3)> = feet
-            .into_iter()
-            .filter_map(|(index, u, v)| {
-                let face = self.faces.get(index)?;
-                let sp = face.surface.point_at(u, v).ok()?;
-                let d = (p - sp).magnitude();
-                let near = d <= bound || tol::within(d - bound, self.tie(), p);
-                near.then_some((d, index, u, v, sp))
-            })
-            .collect();
-        ranked.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let ranked = |(index, u, v): (usize, f64, f64)| {
+            let face = self.faces.get(index)?;
+            let sp = face.surface.point_at(u, v).ok()?;
+            let d = (p - sp).magnitude();
+            let near = d <= bound || tol::within(d - bound, self.tie(), p);
+            near.then_some((d, index, u, v, sp))
+        };
+        // The nearest last.
+        let mut feet: Vec<(f64, usize, f64, f64, Point3)> =
+            feet.into_iter().rev().filter_map(&ranked).collect();
+        feet.sort_by(|a, b| b.0.total_cmp(&a.0));
+        later.sort_by(|a, b| b.0.total_cmp(&a.0));
         let mut met: Option<NearestBoundary> = None;
-        for (d, index, u, v, sp) in ranked {
+        loop {
+            let nearest = feet.last().map_or(f64::INFINITY, |f| f.0);
+            if let Some((least, index)) = later.pop_if(|(least, _)| *least <= nearest) {
+                let limit = met.map_or(bound, |m| m.distance.min(bound));
+                if least > limit && !tol::within(least - limit, self.tie(), p) {
+                    continue;
+                }
+                let foot = self.faces.get(index).and_then(|face| {
+                    let at = face.surface.closest_point(&p, tol).ok()?;
+                    ranked((index, at.0, at.1))
+                });
+                if let Some(foot) = foot {
+                    let after = feet.partition_point(|f| f.0 > foot.0);
+                    feet.insert(after, foot);
+                }
+                continue;
+            }
+            let Some((d, index, u, v, sp)) = feet.pop() else {
+                break;
+            };
             let Some(face) = self.faces.get(index) else {
                 continue;
             };
@@ -1262,8 +1362,8 @@ fn foot(
 }
 
 /// `Some(true)` when `p` is inside the solid, decided by the pseudonormal at
-/// its nearest boundary point; `None` when that cannot be evaluated (the
-/// caller then falls back to ray parity).
+/// its nearest boundary point, or by rays where that cannot be evaluated;
+/// `None` where those do not tell either.
 pub(crate) fn inside_by_pseudonormal(
     model: &BRepModel,
     solid_id: SolidId,
@@ -1275,17 +1375,84 @@ pub(crate) fn inside_by_pseudonormal(
 }
 
 /// Which side of the boundary of `shells` the point `p`, nearest to it at
-/// `nearest`, lies on: by the pseudonormal there, or at a cusp by the cusp.
+/// `nearest`, lies on: by the pseudonormal there, or at a cusp by the cusp, or
+/// where neither tells, as at the tip of a cusp, by rays at the faces.
 fn side_in_shells(
     model: &BRepModel,
     shells: &[ShellId],
     p: Point3,
     nearest: &NearestBoundary,
 ) -> Option<bool> {
-    match pseudonormal_or_cusp(model, shells, nearest)? {
-        Side::Normal(n) => pseudonormal_side(p, nearest, n),
-        Side::Cusp { inside } => Some(inside),
+    let by_rays = || side_by_rays(model, shells, p, nearest.distance);
+    match pseudonormal_or_cusp(model, shells, nearest) {
+        Some(Side::Normal(n)) => pseudonormal_side(p, nearest, n).or_else(by_rays),
+        // Which of the two gaps at a cusp is the solid's is read off samples beside it.
+        Some(Side::Cusp { inside }) => by_rays().or(Some(inside)),
+        None => by_rays(),
     }
+}
+
+/// The side of the boundary of `shells` that `p`, `clear` of it, lies on, by rays from it
+/// at points inside the faces: behind the first face it meets, or in front. A ray is read
+/// where it goes in and out by turns, out at the last, and through no face at a slant too
+/// slight to tell; two that are must agree.
+fn side_by_rays(model: &BRepModel, shells: &[ShellId], p: Point3, clear: f64) -> Option<bool> {
+    // The least sine at which a ray goes through a face.
+    const SLANT: f64 = 1e-3;
+    let aside = Vector3::new(0.0037, 0.0059, 0.0071);
+    let tol = model.tolerance();
+    if clear <= tol.distance() {
+        return None;
+    }
+    let faces = shells.iter().filter_map(|&s| model.shells.get(s));
+    let faces: Vec<FaceId> = faces.flat_map(|s| s.faces.iter().copied()).collect();
+    let cache = FaceTrimCache::new(model);
+    let mut told: Option<bool> = None;
+    for &id in &faces {
+        let Some(at) = middle_of(model, id) else {
+            continue;
+        };
+        // A little aside: in a row of holes the middles of all the walls lie on one line with
+        // their seams, and a ray along that may go by where a wall begins and ends unmet.
+        let way = (at - p + aside * (at - p).magnitude()).normalize().ok()?;
+        let hits = raycast_faces_in(&cache, faces.iter().copied(), p, way).ok()?;
+        let through: Vec<f64> = hits.iter().map(|h| h.normal.dot(&way)).collect();
+        let turns = through.windows(2).all(|w| w[0] * w[1] < 0.0);
+        let apart = hits.windows(2);
+        let mut apart = apart.map(|w| w[1].distance - w[0].distance);
+        let (Some(first), Some(last)) = (through.first(), through.last()) else {
+            continue;
+        };
+        let read = through.iter().all(|s| s.abs() > SLANT)
+            && apart.all(|gap| gap > tol.distance())
+            && turns
+            // Out of the solid at the last; a cavity's own faces look the other way.
+            && (*last > 0.0 || shells.len() == 1);
+        if !read {
+            continue;
+        }
+        let behind = *first > 0.0;
+        match told {
+            None => told = Some(behind),
+            Some(before) => return (before == behind).then_some(behind),
+        }
+    }
+    None
+}
+
+/// A point inside a face, about its middle; `None` where the middle of its edges is off it.
+fn middle_of(model: &BRepModel, id: FaceId) -> Option<Point3> {
+    let face = model.faces.get(id)?;
+    let edges = &model.loops.get(face.outer_loop)?.edges;
+    let mut sum = Vector3::ZERO;
+    for &e in edges {
+        let edge = model.edges.get(e)?;
+        sum += edge.evaluate(0.5, &model.curves).ok()?;
+    }
+    let mean = sum * (1.0 / edges.len().max(1) as f64);
+    let surface = model.surfaces.get(face.surface_id)?;
+    let member = FaceMembership::new(face, model);
+    foot(surface, &member, &mean, model.tolerance()).map(|(at, _)| at)
 }
 
 /// `Some(true)` when `p` is behind the pseudonormal `n` at its nearest point.
@@ -1300,9 +1467,8 @@ fn pseudonormal_side(p: Point3, nearest: &NearestBoundary, n: Vector3) -> Option
 /// the pseudonormal at `p`'s nearest point on it: `Some(true)` when `p` is on
 /// the side the shell's faces point AWAY from (the inside of a shell whose
 /// faces point outward; the outside of a cavity shell, whose faces point into
-/// the cavity). `None` when `p` is within `tol` of the shell, or no
-/// pseudonormal can be evaluated there -- never a guess, and no ray-parity
-/// fallback (the ray solver skips torus and NURBS faces).
+/// the cavity). `None` when `p` is within `tol` of the shell, or neither the
+/// boundary there nor rays at its faces tell -- never a guess.
 ///
 /// Orientation-free containment follows from two readings: `p` lies in the
 /// bounded region the shell encloses exactly when its side differs from the
@@ -1358,7 +1524,7 @@ pub fn classify_points(
         let probe = field.as_ref().and_then(|f| f.probe(p));
         probe.map_or(PointClass::Undetermined, |at| at.class(tol))
     };
-    points.iter().map(class).collect()
+    points.par_iter().map(class).collect()
 }
 
 #[cfg(test)]
@@ -1836,6 +2002,111 @@ mod undetermined_tests {
             PointClass::Outside,
             "nearest {detail:?}"
         );
+    }
+
+    /// Beside the axis of a hole in a row of them, straight on to where its wall begins and
+    /// ends, by rays alone.
+    #[test]
+    fn rays_along_the_seams_of_a_row_of_holes_tell_the_side() {
+        use crate::operations::boolean_general::boolean;
+        const HOLE: f64 = 1.75;
+        let mut m = BRepModel::new();
+        let mut plate = sid(TopologyBuilder::new(&mut m)
+            .create_box_3d(21.0, 14.0, 2.6)
+            .expect("plate"));
+        let middles = [-7.0_f64, -3.5, 0.0, 3.5, 7.0].map(|x| Point3::new(1.0003 * x, 0.0, -2.0));
+        for at in middles {
+            let hole = sid(TopologyBuilder::new(&mut m)
+                .create_cylinder_3d(at, Vector3::Z, HOLE, 4.0)
+                .expect("hole"));
+            let op = BooleanOp::Difference;
+            plate = boolean(&mut m, plate, hole, op, BooleanOptions::default()).expect("cut");
+        }
+        let shells = [m.solids.get(plate).expect("the plate").outer_shell];
+        for at in middles {
+            for z in [-1.3 - 1e-6, -1.3 + 1e-6, 0.0, 0.7] {
+                let p = Point3::new(at.x + 0.043, 0.0, z);
+                let told = side_by_rays(&m, &shells, p, 1.0);
+                assert_ne!(told, Some(true), "{p:?}");
+            }
+        }
+        // And the web between a hole and the plate's side.
+        let p = Point3::new(9.5, 0.0, 0.0);
+        assert_eq!(side_by_rays(&m, &shells, p, 0.5), Some(true));
+    }
+
+    /// A spline face is searched only for a point nothing nearer has been met by, and the
+    /// answer is the one searching every face gives.
+    #[test]
+    fn a_spline_face_is_searched_only_where_it_could_be_nearest() {
+        use crate::math::Vector3;
+        use crate::operations::boolean_general::boolean;
+        use crate::operations::fillet::{fillet_edges, FilletOptions, FilletType};
+        use crate::primitives::surface::GLOBAL_FOOTPOINT_SEARCHES;
+        let mut m = BRepModel::new();
+        let bar = sid(TopologyBuilder::new(&mut m)
+            .create_cylinder_3d(Point3::new(-15.0, 0.0, 0.0), Vector3::X, 6.0, 30.0)
+            .expect("bar"));
+        let stem = sid(TopologyBuilder::new(&mut m)
+            .create_cylinder_3d(Point3::ORIGIN, Vector3::Z, 3.0, 14.0)
+            .expect("stem"));
+        let tee = boolean(
+            &mut m,
+            bar,
+            stem,
+            BooleanOp::Union,
+            BooleanOptions::default(),
+        )
+        .expect("union");
+        let on_both =
+            |p: Point3| (p.x.hypot(p.y) - 3.0).abs() < 1e-5 && (p.y.hypot(p.z) - 6.0).abs() < 1e-5;
+        let index = BoundaryIndex::of_solid(&m, tee).expect("the tee");
+        let rim: Vec<EdgeId> = index
+            .edges
+            .iter()
+            .map(|e| e.id)
+            .filter(|&e| {
+                let edge = m.edges.get(e).expect("an edge");
+                (0..=4).all(|i| on_both(edge.evaluate(f64::from(i) / 4.0, &m.curves).unwrap()))
+            })
+            .collect();
+        assert!(!rim.is_empty());
+        let asked = FilletOptions {
+            fillet_type: FilletType::Constant(1.0),
+            radius: 1.0,
+            ..Default::default()
+        };
+        fillet_edges(&mut m, tee, rim, asked).expect("the round");
+
+        let index = BoundaryIndex::of_solid(&m, tee).expect("the tee");
+        let splines = index.faces.iter().filter(|f| !f.boxes.is_empty()).count();
+        assert!(splines > 0, "the round is no spline");
+        let mut plain = BoundaryIndex::of_solid(&m, tee).expect("the tee");
+        plain.faces.iter_mut().for_each(|f| f.boxes.clear());
+        let mut points = Vec::new();
+        for i in 0..8 {
+            for j in 0..6 {
+                for k in 0..7 {
+                    let [x, y, z] = [i, j, k].map(f64::from);
+                    points.push(Point3::new(-16.3 + 4.7 * x, -7.1 + 2.9 * y, -6.9 + 3.6 * z));
+                }
+            }
+        }
+        let searched = |index: &BoundaryIndex<'_>| {
+            GLOBAL_FOOTPOINT_SEARCHES.with(|n| n.set(0));
+            let found: Vec<f64> = points
+                .iter()
+                .map(|p| index.nearest(*p).expect("a nearest point").distance)
+                .collect();
+            (found, GLOBAL_FOOTPOINT_SEARCHES.with(|n| n.get()))
+        };
+        let (found, few) = searched(&index);
+        let (all, many) = searched(&plain);
+        for ((p, a), b) in points.iter().zip(&found).zip(&all) {
+            assert!((a - b).abs() < 1e-9, "{p:?}: {a} and {b}");
+        }
+        assert!(many >= points.len() * splines);
+        assert!(4 * few < many, "{few} of {many}");
     }
 }
 

@@ -51,7 +51,8 @@ export const READ_TOOLS: ReadonlySet<string> = new Set([
 /** Tools that only ADD: nothing that exists is changed or removed. */
 export const ADDITIVE_TOOLS: ReadonlySet<string> = new Set([
   // new parts, files, views of the work
-  "create_box", "create_cone", "create_cylinder", "create_sphere", "revolve", "nurbs_loft",
+  "create_box", "create_cone", "create_cylinder", "create_sphere", "revolve", "nurbs_loft", "height_field",
+  "scaled_loft", "path_sweep",
   "import_step", "export_part", "guide_attention", "workbench",
   // new sheets and callouts
   "make_drawing", "dimension_part", "drawing_export_sheet", "gdt_datum", "gdt_fcf",

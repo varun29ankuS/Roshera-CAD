@@ -108,27 +108,17 @@ pub(crate) fn surface_clear(s: &dyn Surface, face: &Against) -> bool {
         .unwrap_or(false);
     }
     if let Some(s) = any.downcast_ref::<RuledSurface>() {
-        // Between two splines of the same knots the strip is itself a spline,
-        // straight across: the weights only move points along each ruling.
-        let (Some(a), Some(b)) = (
-            s.curve1.as_any().downcast_ref::<NurbsCurve>(),
-            s.curve2.as_any().downcast_ref::<NurbsCurve>(),
-        ) else {
+        let Some((a, b)) = super::extruded::rails(s) else {
             return false;
         };
-        let same = a.degree == b.degree
-            && a.knots == b.knots
-            && a.control_points.len() == b.control_points.len()
-            && (a.range.start, a.range.end) == (b.range.start, b.range.end);
-        return same
-            && spline_clear(
-                &[a.control_points.clone(), b.control_points.clone()],
-                &[a.weights.clone(), b.weights.clone()],
-                (&[0.0, 0.0, 1.0, 1.0], 1),
-                (&a.knots, a.degree),
-                face,
-            )
-            .unwrap_or(false);
+        return spline_clear(
+            &[a.control_points.clone(), b.control_points.clone()],
+            &[a.weights.clone(), b.weights.clone()],
+            (&[0.0, 0.0, 1.0, 1.0], 1),
+            (&a.knots, a.degree),
+            face,
+        )
+        .unwrap_or(false);
     }
     false
 }
